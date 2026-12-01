@@ -1,0 +1,2742 @@
+Data-Recorder: core files (candle_engine, pressure_engine, pattern_detector, sniper_filter, notifier, main, signal_lab)
+Kotak Neo only. Recorder files (config.py, auth.py, db.py, scrip_master.py, feed.py, record_today.py) and eod_loader.py / check_db.py / live_check.py are not included.
+Run: python notifier.py -> python main.py --mode REPLAY --db recordings/ticks_YYYY-MM-DD.db --speed 0
+signal_lab.py: read-only research tool. Tests single conditions (volume surge, basis, VWAP reversion, ORB, prev-day high/low, OI buildup, ATP reclaim, Nifty RS) against what price did 1/5/15 min later. Evening: python signal_lab.py recordings/ticks_YYYY-MM-DD.db | Live: python signal_lab.py --live
+
+==================================================================
+File: candle_engine.py
+==================================================================
+from collections import deque
+import datetime as dt
+import statistics
+
+import config
+
+WIN_1M = getattr(config, "WIN_1M", 60)
+WIN_5M = getattr(config, "WIN_5M", 300)
+WIN_10M = 600
+WIN_15M = getattr(config, "WIN_15M", 900)
+PRUNE_SEC = getattr(config, "PRUNE_SEC", 905)
+GAP_RESET_SEC = getattr(config, "RECONNECT_GAP_RESET_SEC", 15)
+
+# 1-second bucket tuple indices:
+# [0]sec_ts, [1]open, [2]high, [3]low, [4]close, [5]cum_vol, [6]delta_vol, [7]atp, [8]bid, [9]ask
+
+
+def _empty_ohlcv(price=0.0):
+    return {"o": price, "h": price, "l": price, "c": price, "v": 0, "ready": False}
+
+
+def _is_opening_5m_slot(slot_5m):
+    t = dt.datetime.fromtimestamp(slot_5m * 300, config.IST)
+    return t.hour == 9 and t.minute == 15
+
+
+class _StockBuffer:
+    __slots__ = (
+        "symbol", "is_index", "buf", "clean_since_ts", "needs_reanchor",
+        "last_cum_vol", "last_emit_sec", "prev_close", "day_high", "day_low",
+        "atr", "vol_5m_seed", "completed_5m_vols", "prev_5m_close", "prev_5m_slot",
+        "bar_1m_slot", "bar_1m", "bar_5m_slot", "bar_5m",
+        "corrupt_1m_until", "corrupt_5m_until", "guard_reanchor",
+    )
+
+    def __init__(self, symbol, is_index=False, eod=None, start_ts=None):
+        eod = eod or {}
+        self.symbol = symbol
+        self.is_index = is_index
+        self.buf = deque()
+        self.clean_since_ts = None
+        self.needs_reanchor = True  # first tick of session anchors cum_vol (avoids opening-auction dump)
+        self.last_cum_vol = 0
+        self.last_emit_sec = -1
+
+        self.prev_close = float(eod.get("prev_close") or 0.0)
+        self.day_high = 0.0
+        self.day_low = 0.0
+
+        self.atr = float(eod.get("atr_seed") or 0.0)
+        self.vol_5m_seed = max(1.0, float(eod.get("vol_5m_seed") or 1.0))
+        self.completed_5m_vols = []
+        self.prev_5m_close = 0.0
+        self.prev_5m_slot = None
+
+        self.bar_1m_slot = None
+        self.bar_1m = None
+        self.bar_5m_slot = None
+        self.bar_5m = None
+        self.corrupt_1m_until = -1
+        self.corrupt_5m_until = -1
+        self.guard_reanchor = False  # True when this stock's stream may resume mid-slot (late start / reconnect)
+        if start_ts is not None:  # feed started mid-slot: those first bars are partial, keep out of ATR/RVOL
+            s = int(start_ts)
+            if s % 60 > 10:
+                self.corrupt_1m_until = s // 60
+            if s % 300 > 15:
+                self.corrupt_5m_until = s // 300
+            self.guard_reanchor = s % 60 > 10 or s % 300 > 15
+
+    def mark_reconnect(self, reconnect_ts, gap_sec):
+        if gap_sec <= GAP_RESET_SEC:
+            return
+        disconnect_ts = reconnect_ts - gap_sec
+        self.buf.clear()
+        self.needs_reanchor = True
+        self.guard_reanchor = True  # re-subscription is batched, so this stock may resume after reconnect_ts
+        self.clean_since_ts = None
+        self.corrupt_1m_until = max(self.corrupt_1m_until, int(reconnect_ts // 60))
+        self.corrupt_5m_until = max(self.corrupt_5m_until, int(reconnect_ts // 300))
+        # only bars that were still open when the feed went silent can be missing trades
+        if self.bar_1m is not None and self.bar_1m_slot >= int(disconnect_ts // 60):
+            self.bar_1m["is_corrupted"] = True
+        if self.bar_5m is not None and self.bar_5m_slot >= int(disconnect_ts // 300):
+            self.bar_5m["is_corrupted"] = True
+
+    def _median_5m_vol(self):
+        n = len(self.completed_5m_vols)
+        if n >= 3:
+            return max(1.0, float(statistics.median(self.completed_5m_vols)))
+        if n > 0:
+            return max(1.0, float(statistics.median(self.completed_5m_vols + [self.vol_5m_seed])))
+        return self.vol_5m_seed
+
+    def _finalize_5m_bar(self, slot, bar):
+        if not bar["is_corrupted"] and bar["h"] > 0:
+            tr = bar["h"] - bar["l"]
+            if self.prev_5m_close > 0 and self.prev_5m_slot == slot - 1:  # no gap-spanning true range
+                tr = max(tr, abs(bar["h"] - self.prev_5m_close), abs(bar["l"] - self.prev_5m_close))
+            if self.atr <= 0:
+                self.atr = tr
+            else:
+                self.atr = ((self.atr * 13.0) + tr) / 14.0
+            if not self.is_index and bar["v"] > 0 and not _is_opening_5m_slot(slot):
+                self.completed_5m_vols.append(bar["v"])
+        if bar["c"] > 0:
+            self.prev_5m_close = bar["c"]
+            self.prev_5m_slot = slot
+
+    def _update_clock_bars(self, sec_ts, ltp, dv):
+        slot_1m = sec_ts // 60
+        completed_1m = None
+        if self.bar_1m_slot is None:
+            self.bar_1m_slot = slot_1m
+            self.bar_1m = {
+                "o": ltp, "h": ltp, "l": ltp, "c": ltp, "v": dv,
+                "is_corrupted": slot_1m <= self.corrupt_1m_until,
+            }
+        elif slot_1m > self.bar_1m_slot:
+            completed_1m = dict(self.bar_1m)
+            self.bar_1m_slot = slot_1m
+            self.bar_1m = {
+                "o": ltp, "h": ltp, "l": ltp, "c": ltp, "v": dv,
+                "is_corrupted": slot_1m <= self.corrupt_1m_until,
+            }
+        elif slot_1m == self.bar_1m_slot:
+            b = self.bar_1m
+            if ltp > b["h"]:
+                b["h"] = ltp
+            if ltp < b["l"]:
+                b["l"] = ltp
+            b["c"] = ltp
+            b["v"] += dv
+
+        slot_5m = sec_ts // 300
+        if self.bar_5m_slot is None:
+            self.bar_5m_slot = slot_5m
+            self.bar_5m = {
+                "o": ltp, "h": ltp, "l": ltp, "c": ltp, "v": dv,
+                "is_corrupted": slot_5m <= self.corrupt_5m_until,
+            }
+        elif slot_5m > self.bar_5m_slot:
+            self._finalize_5m_bar(self.bar_5m_slot, self.bar_5m)
+            self.bar_5m_slot = slot_5m
+            self.bar_5m = {
+                "o": ltp, "h": ltp, "l": ltp, "c": ltp, "v": dv,
+                "is_corrupted": slot_5m <= self.corrupt_5m_until,
+            }
+        elif slot_5m == self.bar_5m_slot:
+            b5 = self.bar_5m
+            if ltp > b5["h"]:
+                b5["h"] = ltp
+            if ltp < b5["l"]:
+                b5["l"] = ltp
+            b5["c"] = ltp
+            b5["v"] += dv
+
+        return completed_1m
+
+    def on_tick(self, tick):
+        ts = float(tick["ts"])
+        sec_ts = int(ts)
+        ltp = float(tick["ltp"])
+        if ltp <= 0:
+            return None
+
+        if self.buf and sec_ts < self.buf[-1][0]:
+            return None  # drop out-of-order stale tick
+
+        cum_vol = 0 if self.is_index else int(tick.get("cum_vol") or 0)
+        atp = 0.0 if self.is_index else float(tick.get("atp") or 0.0)
+        bid = 0.0 if self.is_index else float(tick.get("best_bid") or 0.0)
+        ask = 0.0 if self.is_index else float(tick.get("best_ask") or 0.0)
+
+        if tick.get("prev_close"):
+            self.prev_close = float(tick["prev_close"])
+        dh = float(tick.get("day_high") or 0.0)
+        dl = float(tick.get("day_low") or 0.0)
+        self.day_high = max(self.day_high, dh, ltp) if self.day_high else max(dh, ltp)
+        self.day_low = min(self.day_low, dl, ltp) if (self.day_low and dl > 0) else (
+            min(self.day_low, ltp) if self.day_low else (min(dl, ltp) if dl > 0 else ltp)
+        )
+
+        if self.atr <= 0:
+            self.atr = max(ltp * 0.003, 0.05)
+
+        if self.needs_reanchor:
+            dv = 0
+            self.last_cum_vol = cum_vol
+            self.clean_since_ts = sec_ts
+            self.needs_reanchor = False
+            if self.guard_reanchor:  # stream resumed mid-slot: this slot may be missing trades
+                self.guard_reanchor = False
+                if sec_ts % 60 > 10:
+                    self.corrupt_1m_until = max(self.corrupt_1m_until, sec_ts // 60)
+                if sec_ts % 300 > 15:
+                    self.corrupt_5m_until = max(self.corrupt_5m_until, sec_ts // 300)
+        else:
+            dv = max(0, cum_vol - self.last_cum_vol)
+            if cum_vol > self.last_cum_vol:
+                self.last_cum_vol = cum_vol
+
+        # 1-second bucket merge or append
+        if self.buf and self.buf[-1][0] == sec_ts:
+            b = self.buf[-1]
+            if ltp > b[2]:
+                b[2] = ltp
+            if ltp < b[3]:
+                b[3] = ltp
+            b[4] = ltp
+            if cum_vol > b[5]:
+                b[5] = cum_vol
+            b[6] += dv
+            if atp > 0:
+                b[7] = atp
+            b[8] = bid
+            b[9] = ask
+        else:
+            self.buf.append([sec_ts, ltp, ltp, ltp, ltp, cum_vol, dv, atp, bid, ask])
+
+        # Time-based pruning: keep 1 anchor bucket just before (sec_ts - PRUNE_SEC)
+        cutoff = sec_ts - PRUNE_SEC
+        while len(self.buf) > 1 and self.buf[1][0] < cutoff:
+            self.buf.popleft()
+
+        completed_1m = self._update_clock_bars(sec_ts, ltp, dv)
+
+        # Throttle heavy rolling snapshot to max 1/sec/stock (never drop completed_1m)
+        if sec_ts == self.last_emit_sec and completed_1m is None:
+            return None
+        self.last_emit_sec = sec_ts
+
+        return self._build_snapshot(ts, sec_ts, ltp, cum_vol, atp, bid, ask, completed_1m)
+
+    def _build_snapshot(self, ts, now, ltp, cum_vol, atp, bid, ask, completed_1m):
+        t_1m = now - WIN_1M
+        t_5m = now - WIN_5M
+        t_10m = now - WIN_10M
+        t_15m = now - WIN_15M
+
+        o1 = h1 = l1 = None
+        o5 = h5 = l5 = None
+        o15 = h15 = l15 = None
+        s2_o = s2_h = s2_l = s2_c = None
+        s1_o = s1_h = s1_l = s1_c = None
+
+        base_v1 = base_v5 = base_v10 = base_v15 = None
+        anc_p1 = anc_p5 = anc_p15 = None  # last traded price at each window start
+        atp_5m_ago = atp_15m_ago = None
+        rvwap_pv = 0.0
+        rvwap_v = 0
+
+        for b in reversed(self.buf):
+            bts, bo, bh, bl, bc, bvol, bdv, batp = b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+
+            if bts > t_1m:
+                o1 = bo
+                h1 = bh if h1 is None or bh > h1 else h1
+                l1 = bl if l1 is None or bl < l1 else l1
+
+            if bts > t_5m:
+                o5 = bo
+                h5 = bh if h5 is None or bh > h5 else h5
+                l5 = bl if l5 is None or bl < l5 else l5
+            elif bts > t_10m:
+                if s2_c is None:
+                    s2_c = bc
+                s2_o = bo
+                s2_h = bh if s2_h is None or bh > s2_h else s2_h
+                s2_l = bl if s2_l is None or bl < s2_l else s2_l
+            elif bts > t_15m:
+                if s1_c is None:
+                    s1_c = bc
+                s1_o = bo
+                s1_h = bh if s1_h is None or bh > s1_h else s1_h
+                s1_l = bl if s1_l is None or bl < s1_l else s1_l
+
+            if bts > t_15m:
+                o15 = bo
+                h15 = bh if h15 is None or bh > h15 else h15
+                l15 = bl if l15 is None or bl < l15 else l15
+                if bdv > 0:
+                    rvwap_pv += ((bh + bl + bc) / 3.0) * bdv
+                    rvwap_v += bdv
+
+            if base_v1 is None and bts <= t_1m:
+                base_v1 = bvol
+                anc_p1 = bc
+            if base_v5 is None and bts <= t_5m:
+                base_v5 = bvol
+                anc_p5 = bc
+                if batp > 0:
+                    atp_5m_ago = batp
+            if base_v10 is None and bts <= t_10m:
+                base_v10 = bvol
+            if base_v15 is None and bts <= t_15m:
+                base_v15 = bvol
+                anc_p15 = bc
+                if batp > 0:
+                    atp_15m_ago = batp
+                break
+
+        # rolling-window open = price at the window start, so a jump right after it is not lost
+        if o1 is not None and anc_p1 is not None:
+            o1 = anc_p1
+            h1, l1 = max(h1, o1), min(l1, o1)
+        if o5 is not None and anc_p5 is not None:
+            o5 = anc_p5
+            h5, l5 = max(h5, o5), min(l5, o5)
+        if o15 is not None and anc_p15 is not None:
+            o15 = anc_p15
+            h15, l15 = max(h15, o15), min(l15, o15)
+
+        earliest_vol = self.buf[0][5] - self.buf[0][6]  # cum_vol at the START of the earliest bucket
+        bv1 = earliest_vol if base_v1 is None else base_v1
+        bv5 = earliest_vol if base_v5 is None else base_v5
+        bv10 = earliest_vol if base_v10 is None else base_v10
+        bv15 = earliest_vol if base_v15 is None else base_v15
+
+        v1 = max(0, cum_vol - bv1)
+        v5 = max(0, cum_vol - bv5)
+        v15 = max(0, cum_vol - bv15)
+        s2_v = max(0, bv5 - bv10)
+        s1_v = max(0, bv10 - bv15)
+
+        clean_span = (now - self.clean_since_ts) if self.clean_since_ts is not None else 0
+        is_1m_ready = clean_span >= WIN_1M and o1 is not None
+        is_5m_clean = clean_span >= WIN_5M and o5 is not None
+        is_15m_clean = clean_span >= WIN_15M and o15 is not None
+
+        c1m = {"o": o1, "h": h1, "l": l1, "c": ltp, "v": v1, "ready": is_1m_ready} if o1 is not None else _empty_ohlcv(ltp)
+        c5m = {"o": o5, "h": h5, "l": l5, "c": ltp, "v": v5, "ready": is_5m_clean} if o5 is not None else _empty_ohlcv(ltp)
+        c15m = {"o": o15, "h": h15, "l": l15, "c": ltp, "v": v15, "ready": is_15m_clean} if o15 is not None else _empty_ohlcv(ltp)
+
+        med_v = self._median_5m_vol()
+        rvol_5m = 0.0 if self.is_index else round(v5 / med_v, 2)
+        s2_rvol = 0.0 if self.is_index else round(s2_v / med_v, 2)
+        s1_rvol = 0.0 if self.is_index else round(s1_v / med_v, 2)
+
+        fallback_p = o5 if o5 is not None else ltp
+        seg3 = {"o": c5m["o"], "h": c5m["h"], "l": c5m["l"], "c": c5m["c"], "v": v5, "rvol": rvol_5m}
+        seg2 = (
+            {"o": s2_o, "h": s2_h, "l": s2_l, "c": s2_c, "v": s2_v, "rvol": s2_rvol}
+            if s2_o is not None
+            else {"o": fallback_p, "h": fallback_p, "l": fallback_p, "c": fallback_p, "v": s2_v, "rvol": s2_rvol}
+        )
+        fb1 = s2_o if s2_o is not None else fallback_p
+        seg1 = (
+            {"o": s1_o, "h": s1_h, "l": s1_l, "c": s1_c, "v": s1_v, "rvol": s1_rvol}
+            if s1_o is not None
+            else {"o": fb1, "h": fb1, "l": fb1, "c": fb1, "v": s1_v, "rvol": s1_rvol}
+        )
+
+        atr_safe = round(max(self.atr, ltp * 0.0015, 0.05), 2)
+        rvwap_15m = round(rvwap_pv / rvwap_v, 2) if rvwap_v > 0 else (atp if atp > 0 else ltp)
+        day_chg_pct = round(((ltp - self.prev_close) / self.prev_close) * 100.0, 2) if self.prev_close > 0 else 0.0
+
+        return {
+            "symbol": self.symbol,
+            "ts": ts,
+            "ltp": ltp,
+            "atp": atp,
+            "best_bid": bid,
+            "best_ask": ask,
+            "cum_vol": cum_vol,
+            "day_high": self.day_high,
+            "day_low": self.day_low,
+            "prev_close": self.prev_close,
+            "day_chg_pct": day_chg_pct,
+            "c1m": c1m,
+            "c5m": c5m,
+            "c15m": c15m,
+            "seg1": seg1,
+            "seg2": seg2,
+            "seg3": seg3,
+            "rvol_5m": rvol_5m,
+            "atr": atr_safe,
+            "is_5m_clean": is_5m_clean,
+            "is_15m_clean": is_15m_clean,
+            "bar_1m_live": dict(self.bar_1m) if self.bar_1m else _empty_ohlcv(ltp),
+            "bar_1m_completed": completed_1m,
+            "rvwap_15m": rvwap_15m,
+            "atp_5m_ago": atp_5m_ago,
+            "atp_15m_ago": atp_15m_ago,
+        }
+
+
+class CandleEngine:
+    def __init__(self, eod_map=None):
+        self.eod_map = eod_map or {}
+        self._buffers = {}
+        self._start_ts = None  # first tick seen by the engine = when the feed/replay began
+
+    def on_reconnect(self, ts, gap_sec):
+        if gap_sec > GAP_RESET_SEC:
+            self._start_ts = ts  # stocks first seen after this get the mid-slot guard too
+        for buf in self._buffers.values():
+            buf.mark_reconnect(ts, gap_sec)
+
+    def on_tick(self, tick):
+        ev_type = tick.get("type")
+        if ev_type == "RECONNECT":
+            self.on_reconnect(float(tick["ts"]), float(tick.get("gap_sec", 0.0)))
+            return None
+        if ev_type != "TICK":
+            return None
+
+        seg = tick.get("segment")
+        if seg not in ("CASH", "INDEX"):
+            return None  # FUT ticks go to pressure_engine.on_fut_tick()
+
+        if self._start_ts is None:
+            self._start_ts = float(tick["ts"])
+        sym = tick["symbol"]
+        buf = self._buffers.get(sym)
+        if buf is None:
+            buf = _StockBuffer(sym, is_index=(seg == "INDEX"), eod=self.eod_map.get(sym), start_ts=self._start_ts)
+            self._buffers[sym] = buf
+        return buf.on_tick(tick)
+
+
+if __name__ == "__main__":
+    import os
+    import re
+    import sys
+    import db
+    import eod_loader
+
+    db_path = sys.argv[1] if len(sys.argv) > 1 else config.REPLAY_DB_PATH
+    test_sym = sys.argv[2] if len(sys.argv) > 2 else "RELIANCE"
+    m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(db_path))  # replay date -> no EOD lookahead
+    eng = CandleEngine(eod_loader.load_eod_context([test_sym], as_of_date=m.group(0) if m else None))
+    snaps = 0
+    for ev in db.iter_ticks(db_path, symbols=[test_sym]):
+        snap = eng.on_tick(ev)
+        if snap:
+            snaps += 1
+            if snaps % 60 == 0 or snap["bar_1m_completed"]:
+                t_str = dt.datetime.fromtimestamp(snap["ts"], config.IST).strftime("%H:%M:%S")
+                c5 = snap["c5m"]
+                print(
+                    f"[{t_str}] {test_sym} LTP={snap['ltp']:.2f} 5m=({c5['o']:.2f},{c5['h']:.2f},{c5['l']:.2f},{c5['c']:.2f},v={c5['v']}) "
+                    f"RVOL={snap['rvol_5m']:.2f}x ATR={snap['atr']:.2f} RVWAP15={snap['rvwap_15m']:.2f} "
+                    f"clean5m={snap['is_5m_clean']} clean15m={snap['is_15m_clean']}"
+                )
+    print(f"Done. Total 1s snapshots emitted for {test_sym}: {snaps}")
+
+==================================================================
+File: pressure_engine.py
+==================================================================
+from collections import deque
+import datetime as dt
+import statistics
+
+import config
+
+WIN_5M = getattr(config, "WIN_5M", 300)
+WIN_15M = getattr(config, "WIN_15M", 900)
+PRUNE_SEC = getattr(config, "PRUNE_SEC", 905)
+GAP_RESET_SEC = getattr(config, "RECONNECT_GAP_RESET_SEC", 15)
+STALE_QUOTE_SEC = 3.0
+OI_REF_MAX_AGE_SEC = 1200.0  # a "15m" OI reference older than 20 min (after a long gap) is not used
+OI_STALE_SEC = 360.0  # 6 min without any FUT tick carrying OI -> fallback to CASH_ONLY
+
+
+def _clv(h, l, c, ref_ltp):
+    rng = h - l
+    if rng < max(0.05, ref_ltp * 0.0005):  # Zero-Range Guard on flat/5-paise candles
+        return 0.5
+    val = (c - l) / rng
+    return 0.0 if val < 0.0 else (1.0 if val > 1.0 else val)
+
+
+class _PressureState:
+    __slots__ = (
+        "symbol", "has_fut", "committed_cvd", "committed_cvd_vol", "cvd_streak_1m", "cvd_hist",
+        "last_below_atp_ts", "last_above_atp_ts", "rvwap_hist",
+        "fut_ltp", "fut_ts", "fut_oi", "last_oi_seen_ts",
+        "oi_hist", "morning_oi",
+        "basis_hist", "morning_basis_samples", "morning_basis_pct",
+        "morning_basis_locked", "first_basis_ts",
+    )
+
+    def __init__(self, symbol, has_fut=False):
+        self.symbol = symbol
+        self.has_fut = has_fut
+        self.committed_cvd = 0.0
+        self.committed_cvd_vol = 0  # volume behind committed_cvd (excludes pre-start and gap volume)
+        self.cvd_streak_1m = 0
+        self.cvd_hist = deque()       # (sec_ts, proxy_cvd_live, ltp)
+        self.last_below_atp_ts = -1
+        self.last_above_atp_ts = -1
+        self.rvwap_hist = deque()     # (sec_ts, rvwap_15m)
+
+        self.fut_ltp = 0.0
+        self.fut_ts = 0.0
+        self.fut_oi = 0
+        self.last_oi_seen_ts = 0.0
+        self.oi_hist = deque()        # (ts, oi, fut_ltp) — only on actual OI change
+        self.morning_oi = 0
+
+        self.basis_hist = deque()     # (sec_ts, basis_pct)
+        self.morning_basis_samples = []
+        self.morning_basis_pct = None
+        self.morning_basis_locked = False
+        self.first_basis_ts = 0.0
+
+    def on_reconnect(self, gap_sec):
+        if gap_sec <= GAP_RESET_SEC:
+            return
+        # Clear rolling histories that cannot cross a feed gap; preserve exchange-native & cumulative state
+        self.cvd_hist.clear()
+        self.rvwap_hist.clear()
+        self.basis_hist.clear()
+        self.cvd_streak_1m = 0
+        self.last_below_atp_ts = -1
+        self.last_above_atp_ts = -1
+
+    def on_fut_tick(self, tick):
+        ltp = float(tick.get("ltp") or 0.0)
+        if ltp <= 0:
+            return
+        ts = float(tick["ts"])
+        if ts < self.fut_ts:
+            return  # out-of-order futures tick must not move fut_ltp backwards
+        oi = int(tick.get("oi") or 0)
+        self.has_fut = True
+        self.fut_ltp = ltp
+        self.fut_ts = ts
+
+        if oi > 0:
+            self.last_oi_seen_ts = ts  # OI feed alive even when the number is flat
+            # also re-sample every 60s: ref[2] must be the futures price near t-15m, not at the last OI change
+            if not self.oi_hist or oi != self.oi_hist[-1][1] or (ts - self.oi_hist[-1][0]) >= 60.0:
+                self.oi_hist.append((ts, oi, ltp))
+                cutoff = ts - 1800.0  # keep 30m history so 15m anchor is always present
+                while len(self.oi_hist) > 1 and self.oi_hist[1][0] < cutoff:
+                    self.oi_hist.popleft()
+            self.fut_oi = oi
+            if self.morning_oi == 0:
+                t_ist = dt.datetime.fromtimestamp(ts, config.IST)
+                if (t_ist.hour * 100 + t_ist.minute) >= 920:
+                    self.morning_oi = oi
+
+    def _update_morning_basis(self, ts, basis_pct):
+        if self.morning_basis_locked:
+            return
+        t_ist = dt.datetime.fromtimestamp(ts, config.IST)
+        hhmm = t_ist.hour * 100 + t_ist.minute
+        if 920 <= hhmm < 925:
+            self.morning_basis_samples.append(basis_pct)
+            self.morning_basis_pct = statistics.median(self.morning_basis_samples)
+        elif hhmm >= 925:
+            if self.morning_basis_samples and self.first_basis_ts == 0.0:  # 09:20-09:25 window was seen
+                self.morning_basis_pct = statistics.median(self.morning_basis_samples)
+                self.morning_basis_samples.clear()
+                self.morning_basis_locked = True
+            else:  # Late start fallback: seed baseline from first 30s of valid quotes
+                if self.first_basis_ts == 0.0:
+                    self.first_basis_ts = ts
+                self.morning_basis_samples.append(basis_pct)
+                self.morning_basis_pct = statistics.median(self.morning_basis_samples)
+                if (ts - self.first_basis_ts) >= 30.0:
+                    self.morning_basis_samples.clear()
+                    self.morning_basis_locked = True
+
+    def _calc_basis(self, ts, sec_ts, ltp):
+        if not self.has_fut or self.fut_ltp <= 0 or ltp <= 0:
+            return None, None, None, "CASH_ONLY"
+        if abs(ts - self.fut_ts) > STALE_QUOTE_SEC:  # Stale-Quote Guard
+            return None, None, None, "STALE"
+
+        basis_pct = ((self.fut_ltp - ltp) / ltp) * 100.0
+        self._update_morning_basis(ts, basis_pct)
+
+        if self.basis_hist and self.basis_hist[-1][0] == sec_ts:
+            self.basis_hist[-1] = (sec_ts, basis_pct)
+        else:
+            self.basis_hist.append((sec_ts, basis_pct))
+        cutoff = sec_ts - PRUNE_SEC
+        while len(self.basis_hist) > 1 and self.basis_hist[1][0] < cutoff:
+            self.basis_hist.popleft()
+
+        t_15m = sec_ts - WIN_15M
+        ref_b = None
+        for bts, bp in reversed(self.basis_hist):
+            if bts <= t_15m:
+                ref_b = bp
+                break
+        if ref_b is None and (sec_ts - self.basis_hist[0][0]) >= WIN_5M:
+            ref_b = self.basis_hist[0][1]
+
+        b_chg_15m = round(basis_pct - ref_b, 3) if ref_b is not None else None
+        b_chg_day = round(basis_pct - self.morning_basis_pct, 3) if self.morning_basis_pct is not None else None
+        return round(basis_pct, 3), b_chg_15m, b_chg_day, "OK"
+
+    def _calc_oi(self, ts, is_index):
+        if is_index or not self.has_fut or not self.oi_hist or (ts - self.last_oi_seen_ts) > OI_STALE_SEC:
+            return None, None, "NEUTRAL", "CASH_ONLY"
+
+        curr_oi = self.fut_oi
+        curr_p = self.fut_ltp
+        if curr_oi <= 0 or curr_p <= 0:
+            return None, None, "NEUTRAL", "CASH_ONLY"
+
+        t_15m = ts - WIN_15M
+        ref = oldest = None
+        for entry in reversed(self.oi_hist):
+            if entry[0] <= t_15m:
+                if (ts - entry[0]) <= OI_REF_MAX_AGE_SEC:
+                    ref = entry
+                break
+            oldest = entry
+        if ref is None and oldest is not None and (ts - oldest[0]) >= WIN_5M:
+            ref = oldest  # no anchor at t-15m yet: use the oldest sample inside the window (>= 5 min old)
+
+        oi_chg_day = round(((curr_oi - self.morning_oi) / self.morning_oi) * 100.0, 2) if self.morning_oi > 0 else None
+        if ref is None or ref[1] <= 0 or ref[2] <= 0:
+            return None, oi_chg_day, "NEUTRAL", "FULL_FNO"
+
+        oi_chg_15m = round(((curr_oi - ref[1]) / ref[1]) * 100.0, 2)
+        p_chg_15m = ((curr_p - ref[2]) / ref[2]) * 100.0
+
+        # Noise dead-zone: >= 0.20% price move AND >= 0.40% 15m OI (or >= 1.5% day OI with aligned 15m drift)
+        oi_up = (oi_chg_15m >= 0.40) or (oi_chg_day is not None and oi_chg_day >= 1.5 and oi_chg_15m >= 0.15)
+        oi_dn = (oi_chg_15m <= -0.40) or (oi_chg_day is not None and oi_chg_day <= -1.5 and oi_chg_15m <= -0.15)
+        if p_chg_15m >= 0.20 and oi_up:
+            regime = "LONG_BUILDUP"
+        elif p_chg_15m <= -0.20 and oi_up:
+            regime = "SHORT_BUILDUP"
+        elif p_chg_15m >= 0.20 and oi_dn:
+            regime = "SHORT_COVERING"
+        elif p_chg_15m <= -0.20 and oi_dn:
+            regime = "LONG_UNWINDING"
+        else:
+            regime = "NEUTRAL"
+        return oi_chg_15m, oi_chg_day, regime, "FULL_FNO"
+
+    def update(self, snap):
+        ts = float(snap["ts"])
+        sec_ts = int(ts)
+        ltp = float(snap["ltp"])
+        atp = float(snap["atp"])
+        atr = float(snap["atr"])
+        c1, c5, c15 = snap["c1m"], snap["c5m"], snap["c15m"]
+        is_index = (snap["symbol"] == "NIFTY 50")
+
+        # 1. CLV-Weighted Rolling Volume
+        clv_1m = round(_clv(c1["h"], c1["l"], c1["c"], ltp), 3)
+        clv_5m = round(_clv(c5["h"], c5["l"], c5["c"], ltp), 3)
+        clv_15m = round(_clv(c15["h"], c15["l"], c15["c"], ltp), 3)
+        buy_pct_5m = round(clv_5m * 100.0, 1)
+
+        # 2. Proxy-CVD: commit completed 1m bar ONCE (skip corrupted), add live incomplete bar preview
+        comp = snap.get("bar_1m_completed")
+        if comp is not None and not comp.get("is_corrupted"):
+            b_clv = _clv(comp["h"], comp["l"], comp["c"], comp["c"])
+            self.committed_cvd += comp["v"] * (2.0 * b_clv - 1.0)
+            self.committed_cvd_vol += comp["v"]
+            if comp["v"] > 0 and b_clv >= 0.65:
+                self.cvd_streak_1m = (self.cvd_streak_1m + 1) if self.cvd_streak_1m > 0 else 1
+            elif comp["v"] > 0 and b_clv <= 0.35:
+                self.cvd_streak_1m = (self.cvd_streak_1m - 1) if self.cvd_streak_1m < 0 else -1
+            else:
+                self.cvd_streak_1m = 0
+
+        live_b = snap.get("bar_1m_live")
+        if live_b and not live_b.get("is_corrupted"):
+            live_delta = live_b["v"] * (2.0 * _clv(live_b["h"], live_b["l"], live_b["c"], ltp) - 1.0)
+            live_vol = live_b["v"]
+        else:
+            live_delta, live_vol = 0.0, 0
+        cvd_live = self.committed_cvd + live_delta
+        tracked_vol = self.committed_cvd_vol + live_vol
+        cvd_day_ratio = round(max(-1.0, min(1.0, cvd_live / max(1, tracked_vol))), 3) if not is_index else 0.0
+
+        if self.cvd_hist and self.cvd_hist[-1][0] == sec_ts:
+            self.cvd_hist[-1] = (sec_ts, cvd_live, ltp)
+        else:
+            self.cvd_hist.append((sec_ts, cvd_live, ltp))
+        cutoff = sec_ts - PRUNE_SEC
+        while len(self.cvd_hist) > 1 and self.cvd_hist[1][0] < cutoff:
+            self.cvd_hist.popleft()
+
+        # Single forward pass over cvd_hist for 5m/15m slopes + 15m Price-vs-CVD divergence
+        t_5m = sec_ts - WIN_5M
+        t_15m = sec_ts - WIN_15M
+        cvd_5m_ref = cvd_15m_ref = None
+        e_min_p = e_min_cvd = e_max_p = e_max_cvd = None
+        r_min_p = r_min_cvd = r_min_ts = None
+        r_max_p = r_max_cvd = r_max_ts = None
+        check_div = snap["is_15m_clean"] and not is_index
+
+        for bts, bcvd, bp in self.cvd_hist:
+            if bts <= t_15m:
+                cvd_15m_ref = bcvd
+            if bts <= t_5m:
+                cvd_5m_ref = bcvd
+                if check_div and bts >= t_15m:
+                    if e_min_p is None or bp < e_min_p:
+                        e_min_p, e_min_cvd = bp, bcvd
+                    if e_max_p is None or bp > e_max_p:
+                        e_max_p, e_max_cvd = bp, bcvd
+            elif check_div:
+                if r_min_p is None or bp <= r_min_p:  # <= keeps the latest touch of the low
+                    r_min_p, r_min_cvd, r_min_ts = bp, bcvd, bts
+                if r_max_p is None or bp >= r_max_p:
+                    r_max_p, r_max_cvd, r_max_ts = bp, bcvd, bts
+
+        slope_5m = "FLAT"
+        if snap["is_5m_clean"] and c5["v"] > 0:
+            ref5 = self.cvd_hist[0][1] if cvd_5m_ref is None else cvd_5m_ref
+            th5 = max(1.0, c5["v"] * 0.08)
+            d5 = cvd_live - ref5
+            slope_5m = "UP" if d5 >= th5 else ("DOWN" if d5 <= -th5 else "FLAT")
+
+        slope_15m = "FLAT"
+        if snap["is_15m_clean"] and c15["v"] > 0:
+            ref15 = self.cvd_hist[0][1] if cvd_15m_ref is None else cvd_15m_ref
+            th15 = max(1.0, c15["v"] * 0.08)
+            d15 = cvd_live - ref15
+            slope_15m = "UP" if d15 >= th15 else ("DOWN" if d15 <= -th15 else "FLAT")
+
+        cvd_div = "NONE"
+        if (
+            check_div and c15["v"] > 0 and e_min_p is not None and r_min_p is not None
+            and (c15["h"] - c15["l"]) >= max(0.05, ltp * 0.001)  # flat range: price lows/highs are noise
+        ):
+            div_th = max(1.0, c15["v"] * 0.05)
+            rng15 = c15["h"] - c15["l"]
+            # strict > / < plus 1m CLV: a fresh low/high alone (cvd_live == extreme) is not a turn
+            bull_ok = (
+                r_min_p <= e_min_p and (r_min_cvd - e_min_cvd) >= div_th
+                and cvd_live > r_min_cvd and clv_1m >= 0.55 and ltp <= c15["l"] + 0.55 * rng15  # lower part of 15m range
+            )
+            bear_ok = (
+                r_max_p >= e_max_p and (e_max_cvd - r_max_cvd) >= div_th
+                and cvd_live < r_max_cvd and clv_1m <= 0.45 and ltp >= c15["l"] + 0.45 * rng15  # upper part
+            )
+            if bull_ok and bear_ok:
+                cvd_div = "BULLISH_DIV" if r_min_ts >= r_max_ts else "BEARISH_DIV"  # newest extreme wins
+            elif bull_ok:
+                cvd_div = "BULLISH_DIV"
+            elif bear_ok:
+                cvd_div = "BEARISH_DIV"
+
+        # 3. Exchange ATP gap, slope, 5m reclaim & 15m RVWAP direction
+        atp_gap_atr = round((ltp - atp) / atr, 2) if (atp > 0 and atr > 0) else 0.0
+        a5 = snap.get("atp_5m_ago")
+        a15 = snap.get("atp_15m_ago")
+        atp_slope_5m = round(((atp - a5) / a5) * 100.0, 3) if (atp > 0 and a5 and a5 > 0) else 0.0
+        atp_slope_15m = round(((atp - a15) / a15) * 100.0, 3) if (atp > 0 and a15 and a15 > 0) else 0.0
+
+        atp_reclaim = "NONE"
+        if atp > 0:
+            tol = max(0.02, atr * 0.05)
+            if (ltp - atp) >= tol:
+                if self.last_below_atp_ts > 0 and (sec_ts - self.last_below_atp_ts) <= WIN_5M:
+                    atp_reclaim = "BULLISH"
+                self.last_above_atp_ts = sec_ts
+            elif (atp - ltp) >= tol:
+                if self.last_above_atp_ts > 0 and (sec_ts - self.last_above_atp_ts) <= WIN_5M:
+                    atp_reclaim = "BEARISH"
+                self.last_below_atp_ts = sec_ts
+
+        rvwap = float(snap["rvwap_15m"])
+        if self.rvwap_hist and self.rvwap_hist[-1][0] == sec_ts:
+            self.rvwap_hist[-1] = (sec_ts, rvwap)
+        else:
+            self.rvwap_hist.append((sec_ts, rvwap))
+        rv_cut = sec_ts - (WIN_5M + 10)
+        while len(self.rvwap_hist) > 1 and self.rvwap_hist[1][0] < rv_cut:
+            self.rvwap_hist.popleft()
+
+        rvwap_dir = "FLAT"
+        if 60 <= (sec_ts - self.rvwap_hist[0][0]) <= WIN_15M:  # quiet stock: too-old reference gives no direction
+            ref_rv = self.rvwap_hist[0][1]
+            rv_th = max(0.02, ltp * 0.0003)
+            if (rvwap - ref_rv) >= rv_th:
+                rvwap_dir = "UP"
+            elif (ref_rv - rvwap) >= rv_th:
+                rvwap_dir = "DOWN"
+
+        # 4. Intraday Futures-Spot Basis & 5. 15m Rolling Futures OI
+        basis_pct, basis_15m, basis_day, basis_status = (
+            (None, None, None, "CASH_ONLY") if is_index else self._calc_basis(ts, sec_ts, ltp)
+        )
+        oi_15m, oi_day, oi_regime, data_mode = self._calc_oi(ts, is_index)
+
+        return {
+            "clv_1m": clv_1m,
+            "clv_5m": clv_5m,
+            "clv_15m": clv_15m,
+            "buy_pressure_pct_5m": buy_pct_5m,
+            "proxy_cvd_live": round(cvd_live, 1),
+            "proxy_cvd_slope_5m": slope_5m,
+            "proxy_cvd_slope_15m": slope_15m,
+            "proxy_cvd_day_ratio": cvd_day_ratio,
+            "cvd_divergence": cvd_div,
+            "cvd_streak_1m": self.cvd_streak_1m,
+            "atp_gap_atr": atp_gap_atr,
+            "atp_slope_5m_pct": atp_slope_5m,
+            "atp_slope_15m_pct": atp_slope_15m,
+            "atp_reclaim": atp_reclaim,
+            "rvwap_15m": rvwap,
+            "rvwap_15m_dir": rvwap_dir,
+            "basis_pct": basis_pct,
+            "basis_change_15m_pct": basis_15m,
+            "basis_change_day_pct": basis_day,
+            "basis_status": basis_status,
+            "oi_change_15m_pct": oi_15m,
+            "oi_change_day_pct": oi_day,
+            "oi_regime": oi_regime,
+            "data_mode": data_mode,
+        }
+
+
+class PressureEngine:
+    def __init__(self, symbol_to_tokens=None):
+        self._fno_syms = {s for s, m in (symbol_to_tokens or {}).items() if m and m.get("fut")}
+        self._states = {}
+
+    def _state(self, sym):
+        st = self._states.get(sym)
+        if st is None:
+            st = _PressureState(sym, has_fut=(sym in self._fno_syms))
+            self._states[sym] = st
+        return st
+
+    def on_reconnect(self, ts, gap_sec):
+        for st in self._states.values():
+            st.on_reconnect(gap_sec)
+
+    def on_fut_tick(self, tick):
+        if tick.get("type") == "TICK" and tick.get("segment") == "FUT":
+            self._state(tick["symbol"]).on_fut_tick(tick)
+
+    def update(self, candle_snap):
+        return self._state(candle_snap["symbol"]).update(candle_snap)
+
+
+if __name__ == "__main__":
+    import glob
+    import os
+    import sys
+    import re
+    import db
+    import eod_loader
+    from candle_engine import CandleEngine
+
+    if len(sys.argv) > 1:
+        db_path = sys.argv[1]
+    else:
+        files = sorted(f for f in glob.glob(os.path.join(config.RECORDINGS_DIR, "ticks_*.db")) if "sample" not in f)
+        db_path = files[-1] if files else config.REPLAY_DB_PATH
+    test_sym = sys.argv[2] if len(sys.argv) > 2 else "RELIANCE"
+
+    m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(db_path))  # replay date -> no EOD lookahead
+    c_eng = CandleEngine(eod_loader.load_eod_context([test_sym], as_of_date=m.group(0) if m else None))
+    p_eng = PressureEngine()
+    snaps, prev_regime = 0, None
+    for ev in db.iter_ticks(db_path, symbols=[test_sym]):
+        if ev["segment"] == "FUT":
+            p_eng.on_fut_tick(ev)
+            continue
+        snap = c_eng.on_tick(ev)
+        if snap:
+            rep = p_eng.update(snap)
+            snaps += 1
+            if snaps % 60 == 0 or rep["cvd_divergence"] != "NONE" or rep["oi_regime"] != prev_regime:
+                t_str = dt.datetime.fromtimestamp(snap["ts"], config.IST).strftime("%H:%M:%S")
+                print(
+                    f"[{t_str}] {test_sym} [{rep['data_mode']}] CLV5={rep['clv_5m']:.2f} "
+                    f"CVD5/15={rep['proxy_cvd_slope_5m']}/{rep['proxy_cvd_slope_15m']} "
+                    f"Div={rep['cvd_divergence']} ATPgap={rep['atp_gap_atr']:+.2f}ATR "
+                    f"RVWAP={rep['rvwap_15m_dir']} Basis15={rep['basis_change_15m_pct']}({rep['basis_status']}) "
+                    f"OI15={rep['oi_change_15m_pct']}%({rep['oi_regime']})"
+                )
+            prev_regime = rep["oi_regime"]
+    print(f"Done. Evaluated {snaps} snapshots for {test_sym} from {db_path}")
+
+==================================================================
+File: pattern_detector.py
+==================================================================
+def _clamp(val, lo=0.0, hi=100.0):
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def _scale(val, lo, hi, pts):
+    if hi <= lo:
+        return 0.0
+    return _clamp((val - lo) / (hi - lo), 0.0, 1.0) * pts
+
+
+class PatternDetector:
+    def __init__(self, eod_map=None):
+        self.eod_map = eod_map or {}
+
+    def _pack(self, snap, direction, ptype, stop_level, strength, zone="NONE"):
+        sym = snap["symbol"]
+        eod = self.eod_map.get(sym) or {}
+        return {
+            "symbol": sym,
+            "ts": snap["ts"],
+            "direction": direction,
+            "pattern_type": ptype,
+            "trigger_price": snap["ltp"],
+            "structural_stop_level": round(stop_level, 2),
+            "absorption_zone": zone,
+            "pattern_strength": round(_clamp(strength, 0.0, 100.0), 1),
+            "eod_tag": eod.get("eod_tag", "EOD_NEUTRAL"),
+            "eod_deliv_ratio": float(eod.get("deliv_qty_ratio", 1.0)),
+        }
+
+    def _detect_explosive(self, snap, p):
+        c1, c5, c15 = snap["c1m"], snap["c5m"], snap["c15m"]
+        ltp, atp, atr = snap["ltp"], snap["atp"], snap["atr"]
+        rvol = snap["rvol_5m"]
+        if rvol < 2.5 or c5["o"] <= 0 or atp <= 0:
+            return None
+
+        move5 = c5["c"] - c5["o"]
+        body5_pct = (abs(move5) / c5["o"]) * 100.0
+        body1_pct = (abs(c1["c"] - c1["o"]) / c1["o"]) * 100.0 if (c1["ready"] and c1["o"] > 0) else 0.0
+        if abs(move5) < 1.2 * atr:
+            return None
+
+        cvd_dir = p["proxy_cvd_slope_15m"] if snap["is_15m_clean"] else p["proxy_cvd_slope_5m"]
+        dh, dl = snap["day_high"], snap["day_low"]
+
+        # Bullish Explosive Breakout
+        burst_up = (body5_pct >= 0.60) or (body1_pct >= 0.35 and c1["c"] > c1["o"])
+        if move5 > 0 and burst_up and p["clv_5m"] >= 0.75 and ltp > atp and cvd_dir == "UP":
+            if snap["is_15m_clean"] and p["proxy_cvd_slope_5m"] == "DOWN":
+                return None
+            brk_15m = snap["is_15m_clean"] and c15["h"] > 0 and ltp >= c15["h"] * 0.9995
+            brk_day = dh > 0 and ltp >= dh * 0.9995
+            if brk_15m or brk_day:
+                stop_lvl = c5["l"] if (ltp - c5["l"]) <= 1.5 * atr else max(atp, (c5["o"] + ltp) * 0.5)  # tall candle: mid/ATP
+                strength = (
+                    _scale(rvol, 2.5, 5.0, 40.0)
+                    + _scale(p["clv_5m"], 0.75, 1.0, 35.0)
+                    + _scale(move5 / atr, 1.2, 2.5, 25.0)
+                )
+                return self._pack(snap, "BUY", "EXPLOSIVE", stop_lvl, strength)
+
+        # Bearish Explosive Breakdown
+        burst_dn = (body5_pct >= 0.60) or (body1_pct >= 0.35 and c1["c"] < c1["o"])
+        if move5 < 0 and burst_dn and p["clv_5m"] <= 0.25 and ltp < atp and cvd_dir == "DOWN":
+            if snap["is_15m_clean"] and p["proxy_cvd_slope_5m"] == "UP":
+                return None
+            brk_15m = snap["is_15m_clean"] and c15["l"] > 0 and ltp <= c15["l"] * 1.0005
+            brk_day = dl > 0 and ltp <= dl * 1.0005
+            if brk_15m or brk_day:
+                stop_lvl = c5["h"] if (c5["h"] - ltp) <= 1.5 * atr else min(atp, (c5["o"] + ltp) * 0.5)
+                strength = (
+                    _scale(rvol, 2.5, 5.0, 40.0)
+                    + _scale(1.0 - p["clv_5m"], 0.75, 1.0, 35.0)
+                    + _scale(abs(move5) / atr, 1.2, 2.5, 25.0)
+                )
+                return self._pack(snap, "SELL", "EXPLOSIVE", stop_lvl, strength)
+
+        return None
+
+    def _absorption_zone(self, extreme, direction, snap, eod):
+        tol = 0.35 * snap["atr"]
+        if snap["atp"] > 0 and abs(extreme - snap["atp"]) <= tol:
+            return "ATP"
+        day_lvl = snap["day_low"] if direction == "BUY" else snap["day_high"]
+        if day_lvl > 0 and abs(extreme - day_lvl) <= tol:
+            return "DAY_EXTREME"
+        prev_ext = float(eod.get("prev_low" if direction == "BUY" else "prev_high") or 0.0)
+        prev_cls = float(eod.get("prev_close") or snap.get("prev_close") or 0.0)
+        for lvl in (prev_ext, prev_cls):
+            if lvl > 0 and abs(extreme - lvl) <= tol:
+                return "PREV_DAY"
+        return "NONE"
+
+    def _detect_absorption(self, snap, p):
+        c1, c5 = snap["c1m"], snap["c5m"]
+        ltp, atr, rvol = snap["ltp"], snap["atr"], snap["rvol_5m"]
+        rng5 = c5["h"] - c5["l"]
+        if rvol < 2.5 or not c1["ready"] or rng5 < max(0.10, ltp * 0.0025):
+            return None
+        if rng5 < ltp * 0.0040 and rng5 < 0.8 * atr:
+            return None
+
+        eod = self.eod_map.get(snap["symbol"]) or {}
+
+        # Bullish Iceberg Absorption (65%+ lower wick at institutional zone + 1m turn)
+        low_wick = (min(c5["o"], c5["c"]) - c5["l"]) / rng5
+        if low_wick >= 0.65 and p["clv_5m"] >= 0.65 and p["clv_1m"] >= 0.65 and c1["c"] >= c1["o"]:
+            zone = self._absorption_zone(c5["l"], "BUY", snap, eod)
+            if zone != "NONE":
+                div_bonus = 15.0 if p["cvd_divergence"] == "BULLISH_DIV" else 0.0
+                strength = (
+                    _scale(low_wick, 0.65, 0.90, 35.0)
+                    + _scale(rvol, 2.5, 5.0, 30.0)
+                    + _scale(p["clv_5m"], 0.65, 1.0, 10.0)
+                    + _scale(p["clv_1m"], 0.65, 1.0, 10.0)
+                    + div_bonus
+                )
+                return self._pack(snap, "BUY", "ABSORPTION", c5["l"], strength, zone=zone)
+
+        # Bearish Iceberg Absorption (65%+ upper wick at institutional zone + 1m turn)
+        up_wick = (c5["h"] - max(c5["o"], c5["c"])) / rng5
+        if up_wick >= 0.65 and p["clv_5m"] <= 0.35 and p["clv_1m"] <= 0.35 and c1["c"] <= c1["o"]:
+            zone = self._absorption_zone(c5["h"], "SELL", snap, eod)
+            if zone != "NONE":
+                div_bonus = 15.0 if p["cvd_divergence"] == "BEARISH_DIV" else 0.0
+                strength = (
+                    _scale(up_wick, 0.65, 0.90, 35.0)
+                    + _scale(rvol, 2.5, 5.0, 30.0)
+                    + _scale(1.0 - p["clv_5m"], 0.65, 1.0, 10.0)
+                    + _scale(1.0 - p["clv_1m"], 0.65, 1.0, 10.0)
+                    + div_bonus
+                )
+                return self._pack(snap, "SELL", "ABSORPTION", c5["h"], strength, zone=zone)
+
+        return None
+
+    def _detect_stealth(self, snap, p):
+        if not snap["is_15m_clean"]:
+            return None
+        s1, s2, s3, c15 = snap["seg1"], snap["seg2"], snap["seg3"], snap["c15m"]
+        ltp, atp, atr = snap["ltp"], snap["atp"], snap["atr"]
+        if atp <= 0 or c15["o"] <= 0 or s1["o"] <= 0 or s1["c"] <= 0 or s2["c"] <= 0 or s3["o"] <= 0:
+            return None
+
+        avg_rvol = (s1["rvol"] + s2["rvol"] + s3["rvol"]) / 3.0
+        if avg_rvol < 1.3 or s3["rvol"] < 1.1:
+            return None
+
+        # No-Spike Guard: no single 5m leg exceeds 0.60% (uses prior segment close to avoid unanchored open gap)
+        leg1_pct = (abs(s1["c"] - s1["o"]) / s1["o"]) * 100.0
+        leg2_pct = (abs(s2["c"] - s1["c"]) / s1["c"]) * 100.0
+        leg3_pct = max(abs(s3["c"] - s2["c"]) / s2["c"], abs(s3["c"] - s3["o"]) / s3["o"]) * 100.0
+        if max(leg1_pct, leg2_pct, leg3_pct) > 0.60:
+            return None
+
+        move15 = ltp - c15["o"]
+        move15_pct = (abs(move15) / c15["o"]) * 100.0
+        if move15_pct < 0.75 or abs(move15) < 1.5 * atr:
+            return None
+
+        atp_up = (p["atp_slope_5m_pct"] >= 0.0) and (p["atp_slope_15m_pct"] >= 0.0)
+        atp_dn = (p["atp_slope_5m_pct"] <= 0.0) and (p["atp_slope_15m_pct"] <= 0.0)
+        # ATP itself moves during a trend: judge the 15m extreme against ATP as it was, the latest leg against ATP now
+        a15 = snap.get("atp_15m_ago") or atp
+        atp_floor = min(atp, a15)
+        atp_ceil = max(atp, a15)
+
+        # Stealth Uptrend (strict 3-segment staircase)
+        if (
+            move15 > 0
+            and s3["h"] > s2["h"] > s1["h"]
+            and s3["l"] >= s2["l"] >= s1["l"]
+            and s3["c"] > s2["c"] > s1["c"]
+            and ltp > atp
+            and c15["l"] >= (atp_floor - 0.15 * atr)
+            and s3["l"] >= (atp - 0.15 * atr)
+            and atp_up
+            and p["rvwap_15m_dir"] == "UP"
+            and p["clv_15m"] >= 0.70
+            and p["clv_5m"] >= 0.60
+            and p["proxy_cvd_slope_15m"] == "UP"
+        ):
+            accel = 10.0 if s3["rvol"] >= s2["rvol"] else 0.0
+            strength = (
+                _scale(p["clv_15m"], 0.70, 1.0, 35.0)
+                + _scale(avg_rvol, 1.3, 2.8, 30.0)
+                + _scale(move15 / atr, 1.5, 3.0, 25.0)
+                + accel
+            )
+            return self._pack(snap, "BUY", "STEALTH_TREND", s3["l"], strength)
+
+        # Stealth Downtrend (strict 3-segment inverse staircase)
+        if (
+            move15 < 0
+            and s3["h"] <= s2["h"] <= s1["h"]
+            and s3["l"] < s2["l"] < s1["l"]
+            and s3["c"] < s2["c"] < s1["c"]
+            and ltp < atp
+            and c15["h"] <= (atp_ceil + 0.15 * atr)
+            and s3["h"] <= (atp + 0.15 * atr)
+            and atp_dn
+            and p["rvwap_15m_dir"] == "DOWN"
+            and p["clv_15m"] <= 0.30
+            and p["clv_5m"] <= 0.40
+            and p["proxy_cvd_slope_15m"] == "DOWN"
+        ):
+            accel = 10.0 if s3["rvol"] >= s2["rvol"] else 0.0
+            strength = (
+                _scale(1.0 - p["clv_15m"], 0.70, 1.0, 35.0)
+                + _scale(avg_rvol, 1.3, 2.8, 30.0)
+                + _scale(abs(move15) / atr, 1.5, 3.0, 25.0)
+                + accel
+            )
+            return self._pack(snap, "SELL", "STEALTH_TREND", s3["h"], strength)
+
+        return None
+
+    def detect(self, candle_snap, pressure):
+        if not candle_snap or not pressure:
+            return None
+        if candle_snap["symbol"] == "NIFTY 50":
+            return None
+        if not candle_snap["is_5m_clean"] or candle_snap["ltp"] <= 0 or candle_snap["atr"] <= 0:
+            return None
+
+        # Priority conflict resolution: EXPLOSIVE > ABSORPTION > STEALTH_TREND
+        return (
+            self._detect_explosive(candle_snap, pressure)
+            or self._detect_absorption(candle_snap, pressure)
+            or self._detect_stealth(candle_snap, pressure)
+        )
+
+
+if __name__ == "__main__":
+    import datetime as dt
+    import glob
+    import os
+    import re
+    import sys
+    import config
+    import db
+    import eod_loader
+    import scrip_master
+    from candle_engine import CandleEngine
+    from pressure_engine import PressureEngine
+
+    if len(sys.argv) > 1:
+        db_path = sys.argv[1]
+    else:
+        files = sorted(f for f in glob.glob(os.path.join(config.RECORDINGS_DIR, "ticks_*.db")) if "sample" not in f)
+        db_path = files[-1] if files else config.REPLAY_DB_PATH
+
+    arg_sym = sys.argv[2] if len(sys.argv) > 2 else "ALL"
+    m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(db_path))
+    as_of = m.group(0) if m else None
+
+    if arg_sym.upper() == "ALL":
+        syms = scrip_master.load_nifty200_symbols(os.path.join(config.DATA_DIR, "nifty200.csv"))
+        filter_syms = None
+    else:
+        syms = [arg_sym.upper()]
+        filter_syms = syms
+
+    eod_map = eod_loader.load_eod_context(syms, as_of_date=as_of)
+    c_eng = CandleEngine(eod_map)
+    p_eng = PressureEngine()
+    det = PatternDetector(eod_map)
+
+    last_log = {}
+    counts = {"EXPLOSIVE": 0, "ABSORPTION": 0, "STEALTH_TREND": 0}
+    prev_ts = None
+
+    for ev in db.iter_ticks(db_path, symbols=filter_syms):
+        if filter_syms is None and prev_ts is not None:
+            gap = ev["ts"] - prev_ts
+            if gap > config.ZOMBIE_TIMEOUT_SEC:
+                c_eng.on_reconnect(ev["ts"], gap)
+                p_eng.on_reconnect(ev["ts"], gap)
+        prev_ts = ev["ts"]
+
+        if ev["segment"] == "FUT":
+            p_eng.on_fut_tick(ev)
+            continue
+        snap = c_eng.on_tick(ev)
+        if not snap:
+            continue
+        rep = p_eng.update(snap)
+        cand = det.detect(snap, rep)
+        if cand:
+            key = (cand["symbol"], cand["pattern_type"], cand["direction"])
+            if cand["ts"] - last_log.get(key, 0.0) >= 60.0:  # print once per minute per unique setup
+                last_log[key] = cand["ts"]
+                counts[cand["pattern_type"]] += 1
+                t_str = dt.datetime.fromtimestamp(cand["ts"], config.IST).strftime("%H:%M:%S")
+                print(
+                    f"[{t_str}] {cand['symbol']:10} {cand['direction']:4} {cand['pattern_type']:13} "
+                    f"LTP={cand['trigger_price']:.2f} Stop={cand['structural_stop_level']:.2f} "
+                    f"Str={cand['pattern_strength']:4.1f} Zone={cand['absorption_zone']} "
+                    f"RVOL={snap['rvol_5m']:.1f}x CLV5={rep['clv_5m']:.2f} EOD={cand['eod_tag']}"
+                )
+
+    print(f"\nDone ({db_path}) | Unique Setup Bursts: {counts}")
+
+==================================================================
+File: sniper_filter.py
+==================================================================
+import datetime as dt
+
+import config
+
+SIGNAL_START = getattr(config, "SIGNAL_START", "09:25")
+SIGNAL_END = getattr(config, "SIGNAL_END", "15:10")
+BASE_MIN_SCORE = getattr(config, "BASE_MIN_SCORE", 85.0)
+TIGHT_MIN_SCORE = getattr(config, "TIGHT_MIN_SCORE", 90.0)
+TIGHTEN_AFTER = getattr(config, "TIGHTEN_AFTER_ALERTS", 3)
+DAILY_MAX_ALERTS = getattr(config, "DAILY_MAX_ALERTS", 5)
+HOLD_CONFIRM_SEC = getattr(config, "HOLD_CONFIRM_SEC", 20.0)
+HYSTERESIS_PTS = getattr(config, "HYSTERESIS_PTS", 2.0)
+COOLDOWN_SAME_SEC = getattr(config, "COOLDOWN_SAME_MIN", 90) * 60.0
+COOLDOWN_OPP_SEC = getattr(config, "COOLDOWN_OPP_MIN", 30) * 60.0
+MAX_SPREAD_PCT = getattr(config, "MAX_SPREAD_PCT", 0.12)
+MIN_RISK_PCT = getattr(config, "MIN_RISK_PCT", 0.35)
+MAX_RISK_PCT = getattr(config, "MAX_RISK_PCT", 1.25)
+MAX_ATP_EXT_ATR = getattr(config, "MAX_ATP_EXT_ATR", 2.2)
+RUNAWAY_ATP_ATR = 2.4
+MAX_DAY_CHG_PCT = getattr(config, "MAX_DAY_CHG_PCT", 3.5)
+BURST_WINDOW_SEC = 300.0
+BURST_MAX_ALERTS = 2
+MAX_PENDING_SLOTS = 3
+
+
+def _hhmm_int(s):
+    h, m = map(int, s.split(":"))
+    return h * 100 + m
+
+
+START_HHMM = _hhmm_int(SIGNAL_START)
+END_HHMM = _hhmm_int(SIGNAL_END)
+
+
+def _round_tick(price):
+    return round(round(price * 20.0) / 20.0, 2)  # NSE ₹0.05 tick size
+
+
+def _nifty_changes(nifty_state):
+    if not nifty_state:
+        return 0.0, 0.0
+    if "chg_15m_pct" in nifty_state:
+        return float(nifty_state["chg_15m_pct"]), float(nifty_state.get("day_chg_pct", 0.0))
+    c15, c5 = nifty_state.get("c15m"), nifty_state.get("c5m")
+    bar = c15 if (c15 and c15.get("ready") and c15["o"] > 0) else c5
+    chg_15m = ((bar["c"] - bar["o"]) / bar["o"]) * 100.0 if (bar and bar["o"] > 0) else 0.0
+    return chg_15m, float(nifty_state.get("day_chg_pct", 0.0))
+
+
+def _stock_15m_chg(snap):
+    c15, c5 = snap["c15m"], snap["c5m"]
+    bar = c15 if (c15["ready"] and c15["o"] > 0) else c5
+    return ((bar["c"] - bar["o"]) / bar["o"]) * 100.0 if bar["o"] > 0 else 0.0
+
+
+LIVE_MAX_FNO = 90.0   # pillars 1-5 with futures (OI/basis)
+LIVE_MAX_CASH = 70.0  # pillars 1-5 without pillar 3
+
+
+def _final_score(p1, p2, p3, p4, p5, p6, data_mode):
+    # live pillars are scaled to 100; the EOD delivery tag is a bonus on top, so EOD_NEUTRAL stocks can still reach 85+
+    live_max = LIVE_MAX_CASH if data_mode == "CASH_ONLY" else LIVE_MAX_FNO
+    live = (p1 + p2 + p3 + p4 + p5) * 100.0 / live_max
+    breakdown = {
+        "clv_rvol": round(p1, 1), "atp": round(p2, 1), "oi_basis": round(p3, 1),
+        "cvd": round(p4, 1), "rs_pattern": round(p5, 1), "eod": round(p6, 1), "live_scaled": round(live, 1),
+    }
+    return round(min(100.0, live + p6), 1), breakdown
+
+
+def _avg_stealth_rvol(snap):
+    return (snap["seg1"]["rvol"] + snap["seg2"]["rvol"] + snap["seg3"]["rvol"]) / 3.0
+
+
+class SniperFilter:
+    def __init__(self, eod_map=None, audit_rejects=False):
+        self.eod_map = eod_map or {}
+        self.audit_rejects = audit_rejects
+        self._pending = {}       # symbol -> pending state dict (20s hold)
+        self._cooldowns = {}     # symbol -> (last_alert_ts, direction)
+        self._recent_5m = []     # alert timestamps inside rolling 5m burst window
+        self._alerts_sent = 0
+        self._aborts = 0
+        self._rejects = {}       # reason -> count (for calibration audit)
+
+    def _reject(self, reason):
+        self._rejects[reason] = self._rejects.get(reason, 0) + 1
+        return None
+
+    def _active_min_score(self):
+        return TIGHT_MIN_SCORE if self._alerts_sent >= TIGHTEN_AFTER else BASE_MIN_SCORE
+
+    def on_disconnect(self):
+        if self._pending:
+            self._aborts += len(self._pending)
+            self._pending.clear()
+
+    def get_stats(self):
+        return {
+            "alerts_sent": self._alerts_sent,
+            "quota_max": DAILY_MAX_ALERTS,
+            "pending_count": len(self._pending),
+            "aborts": self._aborts,
+            "rejects": dict(self._rejects),
+        }
+
+    def _in_cooldown(self, sym, direction, ts):
+        rec = self._cooldowns.get(sym)
+        if not rec:
+            return False
+        last_ts, last_dir = rec
+        limit = COOLDOWN_SAME_SEC if direction == last_dir else COOLDOWN_OPP_SEC
+        return (ts - last_ts) < limit
+
+    def _check_time_and_spread(self, snap, ts):
+        t_ist = dt.datetime.fromtimestamp(ts, config.IST)
+        hhmm = t_ist.hour * 100 + t_ist.minute
+        if hhmm < START_HHMM or hhmm >= END_HHMM:
+            return "G1_TIME"
+        bid, ask, ltp = snap["best_bid"], snap["best_ask"], snap["ltp"]
+        if bid <= 0 or ask <= 0 or ask < bid or ltp <= 0:
+            return "G2_ZERO_BOOK"
+        if ((ask - bid) / ltp) * 100.0 > MAX_SPREAD_PCT:
+            return "G2_SPREAD"
+        return None
+
+    def _check_hard_guards(self, cand, snap, p, nifty_state, ts):
+        err = self._check_time_and_spread(snap, ts)
+        if err:
+            return err
+
+        d = cand["direction"]
+        ptype = cand["pattern_type"]
+        ltp, atp = snap["ltp"], snap["atp"]
+        gap_atr = p["atp_gap_atr"]
+        day_chg = snap["day_chg_pct"]
+
+        # Guard 3: Anti-Trap / Overextension
+        if d == "BUY" and (gap_atr > MAX_ATP_EXT_ATR or day_chg > MAX_DAY_CHG_PCT):
+            return "G3_OVEREXTENDED"
+        if d == "SELL" and (gap_atr < -MAX_ATP_EXT_ATR or day_chg < -MAX_DAY_CHG_PCT):
+            return "G3_OVEREXTENDED"
+
+        # Guard 4: Nifty 50 & Relative Strength
+        n_15m, _ = _nifty_changes(nifty_state)
+        rs_15m = _stock_15m_chg(snap) - n_15m
+        if d == "BUY" and n_15m < -0.20 and rs_15m < 0.80:
+            return "G4_NIFTY_WEAK"
+        if d == "SELL" and n_15m > 0.20 and rs_15m > -0.80:
+            return "G4_NIFTY_STRONG"
+
+        # Guard 5: Pattern-Aware Pressure, ATP & OI Veto
+        is_buy = (d == "BUY")
+        clv5 = p["clv_5m"] if is_buy else (1.0 - p["clv_5m"])
+        clv15 = p["clv_15m"] if is_buy else (1.0 - p["clv_15m"])
+        clv1 = p["clv_1m"] if is_buy else (1.0 - p["clv_1m"])
+        atp_side_ok = (ltp > atp) if is_buy else (ltp < atp)
+        atp_slope_ok = (p["atp_slope_5m_pct"] > 0.0) if is_buy else (p["atp_slope_5m_pct"] < 0.0)  # flat ATP is not support
+        opp_rvwap = "DOWN" if is_buy else "UP"
+        rvwap_not_against = p["rvwap_15m_dir"] != opp_rvwap
+        rvwap_ok = (p["rvwap_15m_dir"] == ("UP" if is_buy else "DOWN"))
+        want_cvd = "UP" if is_buy else "DOWN"
+        want_div = "BULLISH_DIV" if is_buy else "BEARISH_DIV"
+        oi_reg = p["oi_regime"]
+        bad_oi = ("SHORT_COVERING", "SHORT_BUILDUP") if is_buy else ("LONG_UNWINDING", "LONG_BUILDUP")
+
+        if ptype == "EXPLOSIVE":
+            if clv5 < 0.75:
+                return "G5_CLV_EXPLOSIVE"
+            if not (atp_side_ok and (atp_slope_ok or rvwap_ok) and rvwap_not_against):
+                return "G5_ATP_EXPLOSIVE"
+            if p["data_mode"] == "FULL_FNO" and oi_reg in bad_oi:
+                return f"G5_OI_{oi_reg}"
+
+        elif ptype == "STEALTH_TREND":
+            if clv15 < 0.70 or clv5 < 0.60:
+                return "G5_CLV_STEALTH"
+            if not (atp_side_ok and (atp_slope_ok or rvwap_ok) and rvwap_not_against):
+                return "G5_ATP_STEALTH"
+            if p["data_mode"] == "FULL_FNO" and oi_reg in bad_oi:
+                return f"G5_OI_{oi_reg}"
+
+        elif ptype == "ABSORPTION":
+            if clv5 < 0.65 or clv1 < 0.65:
+                return "G5_CLV_ABSORPTION"
+            if cand["absorption_zone"] == "ATP":
+                if (ltp < atp) if is_buy else (ltp > atp):
+                    return "G5_ABSORB_ATP_RECLAIM"
+            else:
+                mid5 = (snap["c5m"]["h"] + snap["c5m"]["l"]) * 0.5
+                if (ltp < mid5) if is_buy else (ltp > mid5):
+                    return "G5_ABSORB_MIDPOINT"
+                if p["proxy_cvd_slope_5m"] != want_cvd and p["cvd_divergence"] != want_div and clv1 < 0.70:
+                    return "G5_ABSORB_TURN"
+            # No hard OI veto on lagged 15m OI for Absorption; scored in pillar #3
+
+        # Extra strictness in CASH_ONLY mode (no Futures OI confirmation)
+        if p["data_mode"] == "CASH_ONLY":
+            if ptype == "STEALTH_TREND":
+                if _avg_stealth_rvol(snap) < 1.6:
+                    return "G5_CASH_RVOL_STEALTH"
+            elif snap["rvol_5m"] < 2.8:
+                return "G5_CASH_RVOL"
+            # absorption is a reversal: its 15m CVD still shows the prior move, so judge the 5m turn
+            cvd_active = p["proxy_cvd_slope_5m"] if (ptype == "ABSORPTION" or not snap["is_15m_clean"]) else p["proxy_cvd_slope_15m"]
+            if cvd_active != want_cvd and not (ptype == "ABSORPTION" and p["cvd_divergence"] == want_div):
+                return "G5_CASH_CVD"
+
+        return None
+
+    def _compute_score(self, cand, snap, p, nifty_state):
+        d = cand["direction"]
+        is_buy = (d == "BUY")
+        ptype = cand["pattern_type"]
+
+        if ptype == "ABSORPTION":
+            # Reversal-aware 100-pt scoring (doesn't penalize lagging 15m trend metrics at a turning point)
+            dir_clv5 = p["clv_5m"] if is_buy else (1.0 - p["clv_5m"])
+            dir_clv1 = p["clv_1m"] if is_buy else (1.0 - p["clv_1m"])
+            clv_pts = (8.0 if dir_clv5 >= 0.80 else (6.0 if dir_clv5 >= 0.72 else 4.0)) + (
+                4.0 if dir_clv1 >= 0.80 else (2.5 if dir_clv1 >= 0.65 else 0.0)
+            )
+            rv = snap["rvol_5m"]
+            rvol_pts = 13.0 if rv >= 3.5 else (11.0 if rv >= 2.8 else 9.0)
+            p1 = clv_pts + rvol_pts  # max 25
+
+            dir_gap = p["atp_gap_atr"] if is_buy else -p["atp_gap_atr"]
+            if cand["absorption_zone"] == "ATP":
+                reclaim_ok = p["atp_reclaim"] == ("BULLISH" if is_buy else "BEARISH")
+                p2 = 16.0 + (4.0 if reclaim_ok else 0.0)
+            else:
+                # Day Extreme / Prev Day reversal: reward clean recovery into the upper part of the 5m range
+                p2 = (14.0 if dir_gap >= -1.8 else 10.0) + (6.0 if dir_clv5 >= 0.72 else 3.0)  # max 20
+
+            p3 = 0.0
+            if p["data_mode"] == "FULL_FNO":
+                want_reg = "LONG_BUILDUP" if is_buy else "SHORT_BUILDUP"
+                squeeze_reg = "SHORT_COVERING" if is_buy else "LONG_UNWINDING"
+                # at a reversal 15m OI lags (still shows the prior move) while basis leads: 10 + 10
+                oi_pts = (
+                    10.0 if p["oi_regime"] == want_reg
+                    else (9.0 if p["oi_regime"] in ("NEUTRAL", squeeze_reg) else 4.0)
+                )
+                b_pts = 0.0
+                if p["basis_status"] == "OK" and p["basis_change_15m_pct"] is not None:
+                    db = p["basis_change_15m_pct"] if is_buy else -p["basis_change_15m_pct"]
+                    b_pts = 10.0 if db >= 0.05 else (7.0 if db >= 0.03 else (4.0 if db >= 0.01 else 0.0))
+                p3 = oi_pts + b_pts  # max 20
+
+            want_cvd = "UP" if is_buy else "DOWN"
+            want_div = "BULLISH_DIV" if is_buy else "BEARISH_DIV"
+            dir_streak = p["cvd_streak_1m"] if is_buy else -p["cvd_streak_1m"]
+            turn_pts = 7.0 if p["proxy_cvd_slope_5m"] == want_cvd else (3.0 if dir_streak >= 1 else 0.0)
+            div_pts = 8.0 if p["cvd_divergence"] == want_div else (4.0 if dir_streak >= 2 else 0.0)
+            p4 = turn_pts + div_pts  # max 15
+
+            n_15m, _ = _nifty_changes(nifty_state)
+            n_ok = (n_15m >= -0.15) if is_buy else (n_15m <= 0.15)
+            pstr = cand["pattern_strength"]
+            p5 = (7.0 if pstr >= 80.0 else (5.0 if pstr >= 65.0 else 3.0)) + (3.0 if n_ok else 0.0)  # max 10
+
+            want_eod = "EOD_ACCUMULATION" if is_buy else "EOD_DISTRIBUTION"
+            p6 = 10.0 if cand["eod_tag"] == want_eod else 0.0
+
+            return _final_score(p1, p2, p3, p4, p5, p6, p["data_mode"])
+
+        # Pillar 1: CLV Pressure (12) + RVOL (13) = 25
+        raw_clv = p["clv_15m"] if ptype == "STEALTH_TREND" else p["clv_5m"]
+        dir_clv = raw_clv if is_buy else (1.0 - raw_clv)
+        clv_pts = 12.0 if dir_clv >= 0.85 else (9.0 if dir_clv >= 0.75 else (6.0 if dir_clv >= 0.65 else 0.0))
+
+        if ptype == "STEALTH_TREND":
+            rv = _avg_stealth_rvol(snap)
+            rvol_pts = 13.0 if rv >= 2.5 else (10.0 if rv >= 1.8 else (8.0 if rv >= 1.3 else 4.0))
+        else:
+            rv = snap["rvol_5m"]
+            rvol_pts = 13.0 if rv >= 3.5 else (11.0 if rv >= 2.8 else (10.0 if rv >= 2.5 else 5.0))
+        p1 = clv_pts + rvol_pts
+
+        # Pillar 2: Exchange ATP Location (10) + Slope & Reclaim (10) = 20
+        dir_gap = p["atp_gap_atr"] if is_buy else -p["atp_gap_atr"]
+        if 0.2 <= dir_gap <= 1.2:
+            loc_pts = 10.0
+        elif (0.0 <= dir_gap < 0.2) or (1.2 < dir_gap <= 1.8):
+            loc_pts = 6.0
+        elif 1.8 < dir_gap <= 2.2:
+            loc_pts = 3.0
+        else:
+            loc_pts = 0.0
+
+        atp_ok = (
+            (p["atp_slope_5m_pct"] > 0.0 or p["atp_slope_15m_pct"] > 0.0) if is_buy
+            else (p["atp_slope_5m_pct"] < 0.0 or p["atp_slope_15m_pct"] < 0.0)
+        )
+        rv_ok = (p["rvwap_15m_dir"] == ("UP" if is_buy else "DOWN"))
+        slope_pts = 8.0 if (atp_ok and rv_ok) else (4.0 if (atp_ok or rv_ok) else 0.0)
+        reclaim_pts = 2.0 if p["atp_reclaim"] == ("BULLISH" if is_buy else "BEARISH") else 0.0
+        p2 = loc_pts + min(10.0, slope_pts + reclaim_pts)
+
+        # Pillar 3: Futures 15m OI (12) + Intraday Basis (8) = 20 (FULL_FNO only)
+        p3 = 0.0
+        if p["data_mode"] == "FULL_FNO":
+            want_reg = "LONG_BUILDUP" if is_buy else "SHORT_BUILDUP"
+            oi15 = p["oi_change_15m_pct"]
+            if p["oi_regime"] == want_reg:
+                oi_pts = 12.0 if (oi15 is not None and oi15 >= 1.0) else (8.0 if (oi15 is not None and oi15 >= 0.40) else 6.0)
+            elif p["oi_regime"] == "NEUTRAL":
+                oi_pts = 3.0
+            else:
+                oi_pts = 0.0
+
+            b_pts = 0.0
+            if p["basis_status"] == "OK" and p["basis_change_15m_pct"] is not None:
+                db = p["basis_change_15m_pct"] if is_buy else -p["basis_change_15m_pct"]
+                b_pts = 8.0 if db >= 0.08 else (5.0 if db >= 0.04 else (2.0 if db >= 0.01 else 0.0))
+            p3 = oi_pts + b_pts
+
+        # Pillar 4: Proxy-CVD Slope/Ratio (10) + Divergence/Streak (5) = 15
+        want_cvd = "UP" if is_buy else "DOWN"
+        cvd_active = p["proxy_cvd_slope_15m"] if snap["is_15m_clean"] else p["proxy_cvd_slope_5m"]
+        dir_ratio = p["proxy_cvd_day_ratio"] if is_buy else -p["proxy_cvd_day_ratio"]
+        if cvd_active == want_cvd and dir_ratio >= 0.25:
+            cvd_flow = 10.0
+        elif cvd_active == want_cvd:
+            cvd_flow = 6.0
+        else:
+            cvd_flow = 0.0
+
+        want_div = "BULLISH_DIV" if is_buy else "BEARISH_DIV"
+        dir_streak = p["cvd_streak_1m"] if is_buy else -p["cvd_streak_1m"]
+        cvd_bonus = 5.0 if (p["cvd_divergence"] == want_div or dir_streak >= 3) else (2.5 if dir_streak == 2 else 0.0)
+        p4 = cvd_flow + cvd_bonus
+
+        # Pillar 5: Nifty 50 RS (5) + Pattern Strength (5) = 10
+        n_15m, _ = _nifty_changes(nifty_state)
+        rs_15m = _stock_15m_chg(snap) - n_15m
+        dir_rs = rs_15m if is_buy else -rs_15m
+        n_aligned = (n_15m >= 0.0) if is_buy else (n_15m <= 0.0)
+        rs_pts = 5.0 if dir_rs >= 0.50 else (3.0 if n_aligned else 1.0)
+        pstr = cand["pattern_strength"]
+        str_pts = 5.0 if pstr >= 80.0 else (3.0 if pstr >= 60.0 else 1.5)
+        p5 = rs_pts + str_pts
+
+        # Pillar 6: Pre-Market EOD Delivery Bonus = 10
+        want_eod = "EOD_ACCUMULATION" if is_buy else "EOD_DISTRIBUTION"
+        p6 = 10.0 if cand["eod_tag"] == want_eod else 0.0
+
+        return _final_score(p1, p2, p3, p4, p5, p6, p["data_mode"])
+
+    def _build_trade_plan(self, cand, snap, p, score, breakdown, ts):
+        d = cand["direction"]
+        is_buy = (d == "BUY")
+        ltp, atr = snap["ltp"], snap["atr"]
+        struct_lvl = cand["structural_stop_level"]
+
+        band = min(0.20 * atr, ltp * 0.0015)
+        min_risk = ltp * (MIN_RISK_PCT / 100.0)
+        max_risk = min(ltp * (MAX_RISK_PCT / 100.0), max(ltp * 0.0075, 1.8 * atr))  # low-ATR large caps keep 0.75%
+
+        if is_buy:
+            entry_low = _round_tick(ltp)
+            entry_high = _round_tick(ltp + band)
+            sl_atr = ltp - (1.2 * atr)
+            sl_struct = (struct_lvl - 0.15 * atr) if (0 < struct_lvl < ltp) else sl_atr
+            sl_raw = min(sl_atr, sl_struct)
+            nat_risk = ltp - sl_raw
+            if nat_risk > max_risk:
+                return None
+            risk = max(nat_risk, min_risk)
+            stop_loss = _round_tick(ltp - risk)
+            eff_risk = ltp - stop_loss
+            t1 = _round_tick(ltp + 2.0 * eff_risk)
+            t2 = _round_tick(ltp + 3.0 * eff_risk)
+        else:
+            entry_high = _round_tick(ltp)
+            entry_low = _round_tick(ltp - band)
+            sl_atr = ltp + (1.2 * atr)
+            sl_struct = (struct_lvl + 0.15 * atr) if (struct_lvl > ltp) else sl_atr
+            sl_raw = max(sl_atr, sl_struct)
+            nat_risk = sl_raw - ltp
+            if nat_risk > max_risk:
+                return None
+            risk = max(nat_risk, min_risk)
+            stop_loss = _round_tick(ltp + risk)
+            eff_risk = stop_loss - ltp
+            t1 = _round_tick(ltp - 2.0 * eff_risk)
+            t2 = _round_tick(ltp - 3.0 * eff_risk)
+
+        if eff_risk <= 0:
+            return None
+        risk_pct = round((eff_risk / ltp) * 100.0, 2)
+        if risk_pct > MAX_RISK_PCT + 0.05:
+            return None
+
+        # Obstacle note if Previous Day High/Low sits before Target 1
+        eod = self.eod_map.get(cand["symbol"]) or {}
+        obstacle = "None before Target 1"
+        if is_buy:
+            ph = float(eod.get("prev_high") or 0.0)
+            if ltp < ph < t1:
+                obstacle = f"Prev Day High ({ph:.2f}) before Target 1"
+        else:
+            pl = float(eod.get("prev_low") or 0.0)
+            if t1 < pl < ltp:
+                obstacle = f"Prev Day Low ({pl:.2f}) before Target 1"
+
+        atp_dir = "UP" if p["atp_slope_5m_pct"] > 0 else ("DOWN" if p["atp_slope_5m_pct"] < 0 else "FLAT")
+        cvd_dir = p["proxy_cvd_slope_15m"] if snap["is_15m_clean"] else p["proxy_cvd_slope_5m"]
+        clv_disp = p["buy_pressure_pct_5m"] if is_buy else round(100.0 - p["buy_pressure_pct_5m"], 1)
+
+        return {
+            "ts": ts,
+            "symbol": cand["symbol"],
+            "direction": d,
+            "pattern_type": cand["pattern_type"],
+            "score": score,
+            "score_breakdown": breakdown,
+            "quota_used": self._alerts_sent + 1,
+            "quota_max": DAILY_MAX_ALERTS,
+            "entry_low": entry_low,
+            "entry_high": entry_high,
+            "stop_loss": stop_loss,
+            "risk_pct": risk_pct,
+            "target_1": t1,
+            "target_2": t2,
+            "atr": atr,
+            "clv_pct": clv_disp,
+            "rvol_5m": snap["rvol_5m"],
+            "atp_gap_atr": p["atp_gap_atr"],
+            "atp_dir": atp_dir,
+            "oi_change_15m_pct": p["oi_change_15m_pct"],
+            "oi_regime": p["oi_regime"],
+            "basis_change_15m_pct": p["basis_change_15m_pct"],
+            "cvd_dir": cvd_dir,
+            "eod_tag": cand["eod_tag"],
+            "eod_deliv_ratio": cand["eod_deliv_ratio"],
+            "data_mode": p["data_mode"],
+            "obstacle_note": obstacle,
+        }
+
+    def _advance_pending(self, sym, candidate, snap, p, nifty_state, ts):
+        pend = self._pending[sym]
+        cand = pend["candidate"]
+        # Refresh strength/stop if the same setup continues to fire cleanly
+        if candidate and candidate["direction"] == cand["direction"] and candidate["pattern_type"] == cand["pattern_type"]:
+            cand = dict(cand)
+            cand["pattern_strength"] = max(cand["pattern_strength"], candidate["pattern_strength"])
+            pend["candidate"] = cand
+
+        is_buy = (cand["direction"] == "BUY")
+        ltp, atp, atr = snap["ltp"], snap["atp"], snap["atr"]
+        trig = pend["trigger_price"]
+        want_div = "BULLISH_DIV" if is_buy else "BEARISH_DIV"
+        if p["cvd_divergence"] == want_div:
+            pend["had_div"] = True
+
+        # Early Abort 1: price slips against trigger
+        slip = (trig - ltp) if is_buy else (ltp - trig)
+        if slip > max(0.25 * atr, trig * 0.0015):
+            del self._pending[sym]
+            self._aborts += 1
+            return self._reject("G6_ABORT_SLIP")
+
+        # Early Abort 2: lost ATP (skip for non-ATP Absorption reversals)
+        need_atp = not (cand["pattern_type"] == "ABSORPTION" and cand["absorption_zone"] != "ATP")
+        if need_atp and atp > 0 and ((ltp < atp) if is_buy else (ltp > atp)):
+            del self._pending[sym]
+            self._aborts += 1
+            return self._reject("G6_ABORT_ATP")
+
+        # Early Abort 3: runaway chase guard
+        if (is_buy and p["atp_gap_atr"] > RUNAWAY_ATP_ATR) or ((not is_buy) and p["atp_gap_atr"] < -RUNAWAY_ATP_ATR):
+            del self._pending[sym]
+            self._aborts += 1
+            return self._reject("G6_ABORT_RUNAWAY")
+
+        # Still holding inside the 20s window
+        if (ts - pend["start_ts"]) < HOLD_CONFIRM_SEC:
+            return None
+
+        # 20 seconds elapsed -> Final Verification
+        del self._pending[sym]
+        if self._alerts_sent >= DAILY_MAX_ALERTS:
+            return self._reject("DAILY_CAP")
+
+        err = self._check_time_and_spread(snap, ts)
+        if err:
+            self._aborts += 1
+            return self._reject(f"G6_FINAL_{err}")
+
+        # Prune 5m burst window and enforce max 2 alerts per 5 minutes
+        self._recent_5m = [t for t in self._recent_5m if (ts - t) < BURST_WINDOW_SEC]
+        if len(self._recent_5m) >= BURST_MAX_ALERTS:
+            self._aborts += 1
+            return self._reject("BURST_CAP_5M")
+
+        ptype = cand["pattern_type"]
+        if ptype != "ABSORPTION" and p["data_mode"] == "FULL_FNO":  # an OI batch can land during the hold
+            bad_oi = ("SHORT_COVERING", "SHORT_BUILDUP") if is_buy else ("LONG_UNWINDING", "LONG_BUILDUP")
+            if p["oi_regime"] in bad_oi:
+                self._aborts += 1
+                return self._reject(f"G6_FINAL_OI_{p['oi_regime']}")
+
+        if (is_buy and snap["day_chg_pct"] > MAX_DAY_CHG_PCT + 0.5) or (
+            (not is_buy) and snap["day_chg_pct"] < -(MAX_DAY_CHG_PCT + 0.5)
+        ):
+            self._aborts += 1
+            return self._reject("G6_FINAL_DAY_EXT")
+
+        dir_clv = p["clv_15m"] if ptype == "STEALTH_TREND" else p["clv_5m"]
+        dir_clv = dir_clv if is_buy else (1.0 - dir_clv)
+        min_final_clv = 0.72 if ptype == "EXPLOSIVE" else (0.68 if ptype == "STEALTH_TREND" else 0.65)
+        if dir_clv < min_final_clv:
+            self._aborts += 1
+            return self._reject("G6_FINAL_CLV")
+
+        n_15m, _ = _nifty_changes(nifty_state)
+        rs_15m = _stock_15m_chg(snap) - n_15m
+        if (is_buy and n_15m < -0.20 and rs_15m < 0.80) or ((not is_buy) and n_15m > 0.20 and rs_15m > -0.80):
+            self._aborts += 1
+            return self._reject("G6_FINAL_NIFTY")
+
+        # a divergence seen during the hold keeps its credit: price moving out of the lower/upper
+        # part of the 15m range (which ends the divergence flag) means the turn worked, not that it failed
+        p_final = dict(p, cvd_divergence=want_div) if pend.get("had_div") else p
+        score, breakdown = self._compute_score(cand, snap, p_final, nifty_state)
+        min_req = self._active_min_score() - HYSTERESIS_PTS
+        if score < min_req:
+            self._aborts += 1
+            return self._reject("G6_FINAL_SCORE")
+
+        alert = self._build_trade_plan(cand, snap, p, score, breakdown, ts)
+        if alert is None:
+            self._aborts += 1
+            return self._reject("SL_MAX_RISK_EXCEEDED")
+
+        # Confirmed A+ Trade Alert
+        self._alerts_sent += 1
+        self._cooldowns[sym] = (ts, cand["direction"])
+        self._recent_5m.append(ts)
+        return alert
+
+    def evaluate(self, candidate, candle_snap, pressure, nifty_state, ts=None):
+        if not candle_snap or not pressure:
+            return None
+        sym = candle_snap["symbol"]
+        if sym == "NIFTY 50":
+            return None
+        now_ts = float(candle_snap["ts"] if ts is None else ts)
+
+        # Prune stale pending slots (quiet stocks with no tick for > 65s)
+        stale = [s for s, st in self._pending.items() if (now_ts - st["start_ts"]) > (HOLD_CONFIRM_SEC + 45.0)]
+        for s in stale:
+            del self._pending[s]
+            self._aborts += 1
+            self._reject("G6_ABORT_STALE")
+
+        # 1. Advance existing 20s hold state even if candidate paused on intermediate ticks
+        if sym in self._pending:
+            return self._advance_pending(sym, candidate, candle_snap, pressure, nifty_state, now_ts)
+
+        # 2. Fast exit if no new pattern candidate
+        if candidate is None:
+            return None
+        if self._alerts_sent >= DAILY_MAX_ALERTS:
+            return self._reject("DAILY_CAP")
+        if self._in_cooldown(sym, candidate["direction"], now_ts):
+            return self._reject("COOLDOWN")
+
+        # 3. 5 Hard Safety Guards
+        err = self._check_hard_guards(candidate, candle_snap, pressure, nifty_state, now_ts)
+        if err:
+            return self._reject(err)
+
+        # 4. 0-100 Confluence Score
+        score, _ = self._compute_score(candidate, candle_snap, pressure, nifty_state)
+        if score < self._active_min_score():
+            return self._reject("SCORE_BELOW_MIN")
+
+        # 5. Enter Guard 6 (20s Hold State Machine); cap concurrent pending slots by score
+        if len(self._pending) >= MAX_PENDING_SLOTS:
+            worst_sym = min(self._pending, key=lambda s: self._pending[s]["init_score"])
+            if score <= self._pending[worst_sym]["init_score"]:
+                return self._reject("PENDING_SLOT_OUTRANKED")
+            del self._pending[worst_sym]
+            self._aborts += 1
+
+        self._pending[sym] = {
+            "candidate": dict(candidate),
+            "start_ts": now_ts,
+            "trigger_price": float(candle_snap["ltp"]),
+            "init_score": score,
+            "had_div": pressure["cvd_divergence"] == ("BULLISH_DIV" if candidate["direction"] == "BUY" else "BEARISH_DIV"),
+        }
+        return None
+
+
+if __name__ == "__main__":
+    import glob
+    import os
+    import re
+    import sys
+    import db
+    import eod_loader
+    import scrip_master
+    from candle_engine import CandleEngine
+    from pressure_engine import PressureEngine
+    from pattern_detector import PatternDetector
+
+    if len(sys.argv) > 1:
+        db_path = sys.argv[1]
+    else:
+        files = sorted(f for f in glob.glob(os.path.join(config.RECORDINGS_DIR, "ticks_*.db")) if "sample" not in f)
+        db_path = files[-1] if files else config.REPLAY_DB_PATH
+
+    m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(db_path))
+    as_of = m.group(0) if m else None
+    syms = scrip_master.load_nifty200_symbols(os.path.join(config.DATA_DIR, "nifty200.csv"))
+    eod_map = eod_loader.load_eod_context(syms, as_of_date=as_of)
+
+    c_eng = CandleEngine(eod_map)
+    p_eng = PressureEngine()
+    det = PatternDetector(eod_map)
+    sniper = SniperFilter(eod_map, audit_rejects=True)
+
+    nifty_snap = None
+    prev_ts = None
+    alerts = []
+
+    for ev in db.iter_ticks(db_path):
+        if prev_ts is not None:
+            gap = ev["ts"] - prev_ts
+            if gap > config.ZOMBIE_TIMEOUT_SEC:
+                c_eng.on_reconnect(ev["ts"], gap)
+                p_eng.on_reconnect(ev["ts"], gap)
+                sniper.on_disconnect()
+        prev_ts = ev["ts"]
+
+        if ev["segment"] == "FUT":
+            p_eng.on_fut_tick(ev)
+            continue
+
+        snap = c_eng.on_tick(ev)
+        if not snap:
+            continue
+        if snap["symbol"] == "NIFTY 50":
+            nifty_snap = snap
+            continue
+
+        rep = p_eng.update(snap)
+        cand = det.detect(snap, rep)
+        alert = sniper.evaluate(cand, snap, rep, nifty_snap, snap["ts"])
+        if alert:
+            alerts.append(alert)
+            t_str = dt.datetime.fromtimestamp(alert["ts"], config.IST).strftime("%H:%M:%S")
+            print(
+                f"[{t_str}] A+ {alert['direction']:4} {alert['symbol']:10} | {alert['pattern_type']:13} | "
+                f"Score={alert['score']:5.1f} ({alert['data_mode']}) | "
+                f"Entry={alert['entry_low']:.2f}-{alert['entry_high']:.2f} "
+                f"SL={alert['stop_loss']:.2f} ({alert['risk_pct']:.2f}%) "
+                f"T1={alert['target_1']:.2f} T2={alert['target_2']:.2f} | "
+                f"OI={alert['oi_regime']} EOD={alert['eod_tag']}"
+            )
+            print(f"           Breakdown: {alert['score_breakdown']} | Obstacle: {alert['obstacle_note']}")
+
+    stats = sniper.get_stats()
+    print(f"\nDone ({db_path}) | Confirmed A+ Alerts: {stats['alerts_sent']}/{stats['quota_max']} | 20s Aborts: {stats['aborts']}")
+    print("Rejection Audit:", stats["rejects"])
+
+==================================================================
+File: notifier.py
+==================================================================
+import datetime as dt
+import os
+import queue
+import threading
+import time
+
+import requests
+from dotenv import load_dotenv
+
+import config
+import db
+
+TG_TIMEOUT_SEC = 5
+TG_MAX_RETRIES = 3
+
+
+def _load_tg_creds():
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+    return token, chat_id
+
+
+def format_alert(a):
+    icon = "🟢" if a["direction"] == "BUY" else "🔴"
+    t_str = dt.datetime.fromtimestamp(a["ts"], config.IST).strftime("%H:%M:%S")
+    oi_txt = (
+        f"{a['oi_change_15m_pct']:+.2f}% ({a['oi_regime']})"
+        if a.get("oi_change_15m_pct") is not None
+        else f"N/A ({a.get('data_mode', 'CASH_ONLY')})"
+    )
+    basis_txt = f"{a['basis_change_15m_pct']:+.3f}%" if a.get("basis_change_15m_pct") is not None else "N/A"
+    clv_label = "Buy" if a["direction"] == "BUY" else "Sell"
+    clv_val = a["clv_pct"]  # sniper_filter already sends this as pressure in the trade direction
+    lines = [
+        f"{icon} A+ {a['direction']} SIGNAL | {a['symbol']} (NSE Cash)",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"📊 Score: {a['score']:.0f}/100 | Setup: {a['pattern_type']}",
+        f"⏰ Time: {t_str} IST | Quota: {a['quota_used']}/{a['quota_max']}",
+        "",
+        f"💰 Trade Plan (ATR: ₹{a['atr']:.2f}):",
+        f"• Entry Zone: ₹{a['entry_low']:.2f} – ₹{a['entry_high']:.2f}",
+        f"• Stop-Loss:  ₹{a['stop_loss']:.2f} (Risk: {a['risk_pct']:.2f}%)",
+        f"• Target 1:   ₹{a['target_1']:.2f} (1:2 RR)",
+        f"• Target 2:   ₹{a['target_2']:.2f} (1:3 RR)",
+        "",
+        "🔍 Pressure & Confirmation:",
+        f"• CLV (5m): {clv_val:.1f}% {clv_label} | RVOL: {a['rvol_5m']:.2f}x",
+        f"• Exchange ATP: {a['atp_gap_atr']:+.2f} ATR ({a['atp_dir']})",
+        f"• Futures 15m OI: {oi_txt}",
+        f"• Intraday Basis: {basis_txt} | Proxy-CVD: {a['cvd_dir']}",
+        f"• Pre-Market EOD: {a['eod_tag']} ({a['eod_deliv_ratio']:.2f}x Deliv)",
+    ]
+    if a.get("obstacle_note"):
+        lines.append(f"\n⚠️ Note: {a['obstacle_note']}")
+    return "\n".join(lines)
+
+
+class Notifier:
+    def __init__(self, alert_queue, core_db_path=None, enable_telegram=True):
+        self.alert_queue = alert_queue
+        self.core_db_path = core_db_path  # None in REPLAY mode so live journal stays clean
+        self.token, self.chat_id = _load_tg_creds()
+        self.enable_telegram = bool(enable_telegram and self.token and self.chat_id)
+        if enable_telegram and not self.enable_telegram:
+            print("[NOTIFY] TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing in .env — console only")
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._worker, name="notifier", daemon=True)
+
+    def _post_telegram(self, text):
+        if not self.enable_telegram:
+            return False
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        payload = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True}
+        for attempt in range(1, TG_MAX_RETRIES + 1):
+            try:
+                r = requests.post(url, json=payload, timeout=TG_TIMEOUT_SEC)
+                if r.ok:
+                    return True
+                print(f"[NOTIFY] Telegram HTTP {r.status_code}: {r.text[:120]}")
+            except Exception as e:
+                print(f"[NOTIFY] Telegram attempt {attempt}/{TG_MAX_RETRIES} failed: {e}")
+            if attempt < TG_MAX_RETRIES:
+                time.sleep(attempt)
+        return False
+
+    def _handle_item(self, item, conn):
+        if item.get("_kind") == "SYSTEM":
+            text = item["text"]
+            print(f"[SYSTEM] {text}")
+            self._post_telegram(text)
+            return
+        msg = format_alert(item)
+        print(f"\n{msg}\n")
+        if conn is not None:
+            try:
+                db.log_alert(conn, item)
+            except Exception as e:
+                print(f"[NOTIFY] Journal DB write failed: {e}")
+        self._post_telegram(msg)
+
+    def _worker(self):
+        conn = db.init_core_db(self.core_db_path) if self.core_db_path else None
+        try:
+            while not self._stop.is_set() or not self.alert_queue.empty():
+                try:
+                    item = self.alert_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                try:
+                    self._handle_item(item, conn)
+                except Exception as e:
+                    print(f"[NOTIFY] Error processing item: {e!r}")
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def send_system_msg(self, text):
+        self.alert_queue.put({"_kind": "SYSTEM", "text": text})
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=15)
+
+
+if __name__ == "__main__":
+    q = queue.Queue()
+    n = Notifier(q, core_db_path=None, enable_telegram=True)
+    n.start()
+    n.send_system_msg("✅ Nifty 200 Sniper Notifier smoke test successful.")
+    n.stop()
+
+==================================================================
+File: main.py
+==================================================================
+import argparse
+import datetime as dt
+import glob
+import os
+import queue
+import re
+import signal
+import sqlite3
+import time
+
+import auth
+import config
+import db
+import eod_loader
+import scrip_master
+from candle_engine import CandleEngine
+from feed import LiveFeed, ReplayFeed
+from notifier import Notifier
+from pattern_detector import PatternDetector
+from pressure_engine import PressureEngine
+from sniper_filter import SniperFilter
+
+PULSE_SEC = 900  # 15-minute terminal market pulse
+DISCONNECT_WARN_SEC = 60.0
+REPLAY_QUEUE_MAX = 200_000  # replay reads the DB faster than the engines run; cap memory
+
+
+def _now_ist():
+    return dt.datetime.now(config.IST)
+
+
+def _hhmm_to_ts(date_str, hhmm):
+    if not hhmm:
+        return None
+    h, m = map(int, hhmm.split(":"))
+    d = dt.date.fromisoformat(date_str)
+    return dt.datetime(d.year, d.month, d.day, h, m, tzinfo=config.IST).timestamp()
+
+
+def _infer_replay_fno(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        futs = {r[0] for r in conn.execute("SELECT DISTINCT symbol FROM ticks WHERE segment = 'FUT'")}
+    finally:
+        conn.close()
+    return {s: {"cash": s, "fut": s} for s in futs}
+
+
+def _print_pulse(ts, mode, nifty, latest, stats, ticks_win, qsize, start_wall):
+    t_str = dt.datetime.fromtimestamp(ts, config.IST).strftime("%H:%M:%S")
+    adv = dec = abv = blw = lb = sb = sc = lu = 0
+    for sym, (snap, rep) in latest.items():
+        if sym == "NIFTY 50":
+            continue
+        if snap["day_chg_pct"] > 0:
+            adv += 1
+        elif snap["day_chg_pct"] < 0:
+            dec += 1
+        if snap["atp"] > 0:
+            if snap["ltp"] >= snap["atp"]:
+                abv += 1
+            else:
+                blw += 1
+        reg = rep["oi_regime"]
+        if reg == "LONG_BUILDUP":
+            lb += 1
+        elif reg == "SHORT_BUILDUP":
+            sb += 1
+        elif reg == "SHORT_COVERING":
+            sc += 1
+        elif reg == "LONG_UNWINDING":
+            lu += 1
+    ratio = f"{adv / max(1, dec):.2f}"
+    up_m = int((time.monotonic() - start_wall) // 60)
+    tps = ticks_win / max(1.0, min(PULSE_SEC, time.monotonic() - start_wall))
+    print(
+        "\n═══════════════════════════════════════════════════════════\n"
+        f"📡 NIFTY 200 MARKET PULSE | {t_str} IST | {mode}\n"
+        "═══════════════════════════════════════════════════════════\n"
+        f"• Nifty 50:     {nifty['ltp']:,.2f} ({nifty['day_chg_pct']:+.2f}%) | 15m: {nifty['trend_15m']} ({nifty['chg_15m_pct']:+.2f}%)\n"
+        f"• Breadth:      {adv} Adv | {dec} Dec | Ratio: {ratio}\n"
+        f"• ATP Control:  {abv} Above ATP | {blw} Below ATP\n"
+        f"• Futures OI:   {lb} Long BU | {sb} Short BU | {sc} Short Cov | {lu} Long Unw\n"
+        f"• Sniper State: Alerts {stats['alerts_sent']}/{stats['quota_max']} | Pending(20s): {stats['pending_count']} | Rej: {sum(stats['rejects'].values())}\n"
+        f"• Health:       ~{tps:.0f} ticks/s | Queue: {qsize} | Uptime: {up_m // 60}h {up_m % 60}m\n"
+        "═══════════════════════════════════════════════════════════"
+    )
+
+
+def _update_nifty(snap, nifty):
+    # never use day_chg_pct here: it carries the overnight gap; fall back to 5m, then 0
+    c15, c5 = snap["c15m"], snap["c5m"]
+    bar = c15 if (c15["ready"] and c15["o"] > 0) else (c5 if (c5["ready"] and c5["o"] > 0) else None)
+    chg_15 = ((bar["c"] - bar["o"]) / bar["o"]) * 100.0 if bar else 0.0
+    trend = "BULLISH" if chg_15 >= 0.10 else ("BEARISH" if chg_15 <= -0.10 else "SIDEWAYS")
+    nifty.update({
+        "ltp": snap["ltp"],
+        "day_chg_pct": snap["day_chg_pct"],
+        "chg_15m_pct": round(chg_15, 2),
+        "trend_15m": trend,
+        "ready": bool(bar),
+    })
+
+
+def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_filter=None):
+    is_live = (mode == "LIVE")
+    shutdown_hhmm = getattr(config, "SHUTDOWN_TIME", "15:35")
+    if is_live and _now_ist().strftime("%H:%M") >= shutdown_hhmm:
+        print(f"Past {shutdown_hhmm} IST — market session closed.")
+        return
+
+    symbols = scrip_master.load_nifty200_symbols(os.path.join(config.DATA_DIR, "nifty200.csv"))
+    tick_queue = queue.Queue() if is_live else queue.Queue(maxsize=REPLAY_QUEUE_MAX)  # LIVE must never block the feed
+    alert_queue = queue.Queue()
+    writer = None
+
+    if is_live:
+        print("[INIT] Updating NSE EOD Bhavcopy...")
+        try:
+            eod_loader.load_eod()
+        except Exception as e:  # NSE down must not stop the live scanner
+            print(f"[INIT] EOD update failed ({e}); continuing with cached SQLite EOD data")
+        eod_map = eod_loader.load_eod_context(symbols)
+        client = auth.get_authenticated_client()
+        print("[INIT] Kotak Neo login successful")
+        token_to_info, symbol_to_tokens = scrip_master.load_symbol_maps(client, symbols)
+        db_path = os.path.join(config.RECORDINGS_DIR, f"ticks_{_now_ist():%Y-%m-%d}.db")
+        writer = db.TickDBWriter(db_path, flush_size=config.DB_FLUSH_TICKS, flush_sec=config.DB_FLUSH_SEC)
+        feed = LiveFeed(client, token_to_info, tick_queue)
+        notifier = Notifier(alert_queue, core_db_path=config.CORE_DB_PATH, enable_telegram=True)
+    else:
+        if not replay_db:
+            files = sorted(f for f in glob.glob(os.path.join(config.RECORDINGS_DIR, "ticks_*.db")) if "sample" not in f)
+            replay_db = files[-1] if files else config.REPLAY_DB_PATH
+        m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(replay_db))
+        as_of = m.group(0) if m else None
+        eod_map = eod_loader.load_eod_context(symbols, as_of_date=as_of)
+        symbol_to_tokens = _infer_replay_fno(replay_db)
+        start_ts = _hhmm_to_ts(as_of, start_hhmm) if as_of else None
+        end_ts = _hhmm_to_ts(as_of, end_hhmm) if as_of else None
+        sub_syms = sorted(set(sym_filter) | {"NIFTY 50"}) if sym_filter else None
+        spd = config.REPLAY_SPEED if speed is None else speed
+        print(f"[REPLAY] DB={replay_db} | Date={as_of} | Speed={spd}x | Symbols={len(sub_syms) if sub_syms else 'ALL'}")
+        feed = ReplayFeed(replay_db, tick_queue, speed=spd, start_ts=start_ts, end_ts=end_ts, symbols=sub_syms)
+        notifier = Notifier(alert_queue, core_db_path=None, enable_telegram=False)
+
+    c_eng = CandleEngine(eod_map)
+    p_eng = PressureEngine(symbol_to_tokens)
+    detector = PatternDetector(eod_map)
+    sniper = SniperFilter(eod_map)
+
+    nifty = {"ltp": 0.0, "day_chg_pct": 0.0, "chg_15m_pct": 0.0, "trend_15m": "SIDEWAYS", "ready": False}
+    latest = {}
+    stop = {"flag": False}
+    start_wall = time.monotonic()
+    last_pulse_slot = -1
+    ticks_since_pulse = 0
+    total_ticks = 0
+    disconnected_at = None
+    warned_disconnect = False
+
+    notifier.start()
+    try:
+        feed.start()
+        signal.signal(signal.SIGINT, lambda *_: stop.update(flag=True))
+        if is_live:
+            notifier.send_system_msg(f"🟢 Nifty 200 Sniper Scanner ONLINE ({len(token_to_info)} tokens).")
+
+        while not stop["flag"]:
+            if is_live and _now_ist().strftime("%H:%M") >= shutdown_hhmm:
+                break
+            try:
+                ev = tick_queue.get(timeout=1.0)
+            except queue.Empty:
+                if writer and (time.monotonic() - writer.last_flush) >= config.DB_FLUSH_SEC:
+                    writer.flush()
+                if is_live and disconnected_at and not warned_disconnect and (time.time() - disconnected_at) >= DISCONNECT_WARN_SEC:
+                    warned_disconnect = True
+                    notifier.send_system_msg("⚠️ CRITICAL: Kotak feed disconnected for >60s. Auto-reconnect active.")
+                if not is_live and not feed._thread.is_alive() and tick_queue.empty():
+                    break
+                continue
+
+            ev_type = ev["type"]
+            if ev_type == "DISCONNECT":
+                sniper.on_disconnect()
+                disconnected_at = ev["ts"]
+                warned_disconnect = False
+                print(f"[FEED] DISCONNECT at {dt.datetime.fromtimestamp(ev['ts'], config.IST):%H:%M:%S}")
+                continue
+
+            if ev_type == "RECONNECT":
+                gap = float(ev.get("gap_sec", 0.0))
+                c_eng.on_tick(ev)
+                p_eng.on_reconnect(ev["ts"], gap)
+                sniper.on_disconnect()
+                disconnected_at = None
+                print(f"[FEED] RECONNECT gap={gap:.1f}s — 5m/15m clean warmup enforced")
+                if is_live and gap >= DISCONNECT_WARN_SEC:
+                    notifier.send_system_msg(f"🔄 Feed reconnected after {gap:.0f}s gap. Re-anchoring 5m/15m buffers.")
+                continue
+
+            # Normal TICK event
+            total_ticks += 1
+            ticks_since_pulse += 1
+            if writer:
+                writer.add(ev)
+            if ev["segment"] == "FUT":
+                p_eng.on_fut_tick(ev)
+                continue
+
+            snap = c_eng.on_tick(ev)
+            if snap is None:
+                continue
+            rep = p_eng.update(snap)
+            sym = snap["symbol"]
+            latest[sym] = (snap, rep)
+
+            if sym == "NIFTY 50":
+                _update_nifty(snap, nifty)
+            else:
+                cand = detector.detect(snap, rep)
+                alert = sniper.evaluate(cand, snap, rep, nifty, snap["ts"])
+                if alert:
+                    alert_queue.put(alert)
+
+            # Tick-Clock 15-minute Market Pulse (works identically in LIVE & REPLAY)
+            ev_ts = snap["ts"]
+            slot_15m = int(ev_ts) // PULSE_SEC
+            if last_pulse_slot == -1:
+                last_pulse_slot = slot_15m
+            elif slot_15m > last_pulse_slot:
+                t_ist = dt.datetime.fromtimestamp(ev_ts, config.IST)
+                if (t_ist.hour * 100 + t_ist.minute) >= 930:
+                    _print_pulse(ev_ts, mode, nifty, latest, sniper.get_stats(), ticks_since_pulse, tick_queue.qsize(), start_wall)
+                last_pulse_slot = slot_15m
+                ticks_since_pulse = 0
+    finally:
+        print("\n[MAIN] Shutting down gracefully...")
+        feed.stop()
+        if writer:
+            while True:
+                try:
+                    writer.add(tick_queue.get_nowait())
+                except queue.Empty:
+                    break
+            writer.close()
+        st = sniper.get_stats()
+        summary = f"🛑 Scanner stopped ({mode}) | Ticks: {total_ticks:,} | A+ Alerts: {st['alerts_sent']}/{st['quota_max']}"
+        if is_live:
+            notifier.send_system_msg(summary)
+        else:
+            print(summary)
+            print(f"20s Aborts: {st['aborts']} | Rejects: {st['rejects']}")
+        notifier.stop()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="Nifty 200 Real-Time Sniper Scanner")
+    p.add_argument("--mode", choices=("LIVE", "REPLAY"), default=config.MODE)
+    p.add_argument("--db", dest="replay_db", default=None)
+    p.add_argument("--speed", type=float, default=None, help="Replay speed (0 = max speed)")
+    p.add_argument("--start", dest="start_hhmm", default=None, help="Replay start HH:MM IST")
+    p.add_argument("--end", dest="end_hhmm", default=None, help="Replay end HH:MM IST")
+    p.add_argument("--symbols", default=None, help="Comma-separated symbols for replay")
+    args = p.parse_args()
+    syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
+    run(args.mode, args.replay_db, args.speed, args.start_hhmm, args.end_hhmm, syms)
+
+==================================================================
+File: signal_lab.py
+==================================================================
+import bisect
+import collections
+import csv
+import datetime as dt
+import os
+import re
+import sqlite3
+import statistics
+import sys
+
+import config
+
+# ---- tweakable thresholds -------------------------------------------------
+WINDOW = ("09:20", "15:00")         # signals only inside this IST window
+COOLDOWN_SEC = 600                  # same probe + symbol fires at most once per 10 min
+HORIZONS = (60, 300, 900)           # outcome checkpoints (seconds)
+TARGET_PCT, STOP_PCT = 0.30, 0.30   # "target before stop" test
+COST_BPS = 10                       # assumed round-trip cost for the net column
+VOL60_RATIO, VOL60_MOVE = 3.0, 0.15        # 60s volume >= 3x median minute, price move >= 0.15%
+VOL180_RATIO, VOL180_MOVE = 2.5, 0.30      # 180s volume >= 2.5x (3 median minutes), move >= 0.30%
+BASIS_CHG = 0.05                    # basis change over 5 min >= 0.05 percentage points
+BASIS_FRESH_SEC = 3                 # cash and future quotes must be this close in time
+VWAP_DEV = 1.0                      # ltp at least 1% away from ATP
+VWAP_FROM = "09:45"                 # ATP is too young before this
+ORB_END = "09:30"                   # opening range = first 15 minutes
+ORB_BUFFER = 0.05                   # break must clear the range by 0.05%
+PDHL_BUFFER = 0.05                  # break of previous day high/low by 0.05%
+OI_CHG, OI_PRICE = 1.0, 0.30        # 15m futures OI >= +1% with futures price move >= 0.30%
+RECLAIM_BAND = 0.10                 # ATP reclaim: was >= 0.10% below/above ATP within 5 min, now >= 0.10% beyond
+RS_GAP = 1.0                        # stock 15m change beats Nifty 15m change by >= 1.0 point
+ONCE_PER_DAY = ("ORB_BREAK", "PDH_PDL_BREAK")
+OUT_DIR = "lab_results"
+LIVE_CATCHUP_MIN = 0                # 0 = live mode replays the whole day from 09:15 (set e.g. 35 to start faster)
+# ---------------------------------------------------------------------------
+
+IST = config.IST
+
+
+def _hm(ts):
+    return dt.datetime.fromtimestamp(ts, IST).strftime("%H:%M")
+
+
+def _clean(seg, ltp, bid, ask, hi, lo):
+    if ltp <= 0:
+        return False
+    if seg == "CASH" and bid > 0 and ask > 0 and ask < bid:
+        return False  # crossed book = call auction
+    if hi > 0 and lo > 0 and not (lo - 0.05 <= ltp <= hi + 0.05):
+        return False  # indicative auction price
+    return True
+
+
+class _Sym:
+    __slots__ = ("hist", "min_vols", "last_min", "last_min_cv", "fut", "cash", "basis", "last_sec", "fired",
+                 "orb_hi", "orb_lo", "oi_hist", "last_below", "last_above", "med")
+
+    def __init__(self):
+        self.hist = []                       # (sec, ltp, cum_vol, atp) one per second, ~31 min (list: bisect lookups)
+        self.min_vols = collections.deque()  # completed 1-minute volumes, last 30
+        self.last_min = None
+        self.last_min_cv = None
+        self.fut = None                      # (ts, ltp)
+        self.cash = None                     # (ts, ltp)
+        self.basis = collections.deque()     # (sec, basis_pct), ~6 min
+        self.last_sec = -1
+        self.fired = {}                      # probe -> last fire ts
+        self.orb_hi = self.orb_lo = None     # 09:15-09:30 range
+        self.oi_hist = collections.deque()   # (sec, oi, fut_ltp) sampled every 60s, ~20 min
+        self.last_below = self.last_above = -1e12  # last time clearly below / above ATP
+        self.med = None                      # cached median minute volume
+
+
+def _ago(hist, sec, back):
+    i = bisect.bisect_right(hist, sec - back, key=lambda x: x[0]) - 1  # last entry at or before sec - back
+    return (hist[i][1], hist[i][2]) if i >= 0 else None
+
+
+def _probes(st, sec, ltp, cv, atp, prev_hl=None, nifty=None):
+    out = []
+    hm = _hm(sec)
+    if hm < ORB_END:  # build the opening range, no signals yet
+        st.orb_hi = ltp if st.orb_hi is None else max(st.orb_hi, ltp)
+        st.orb_lo = ltp if st.orb_lo is None else min(st.orb_lo, ltp)
+    if atp > 0:
+        if ltp <= atp * (1 - RECLAIM_BAND / 100):
+            st.last_below = sec
+        if ltp >= atp * (1 + RECLAIM_BAND / 100):
+            st.last_above = sec
+    if not (WINDOW[0] <= hm < WINDOW[1]):
+        return out
+    med = st.med
+    for name, back, ratio, move in (("VOL_SURGE_60", 60, VOL60_RATIO, VOL60_MOVE), ("VOL_SURGE_180", 180, VOL180_RATIO, VOL180_MOVE)):
+        prev = _ago(st.hist, sec, back)
+        if med and med > 0 and prev:
+            vol = cv - prev[1]
+            mv = (ltp - prev[0]) / prev[0] * 100
+            if vol >= ratio * med * (back / 60) and abs(mv) >= move:
+                out.append((name, "BUY" if mv > 0 else "SELL", f"vol={vol} x{vol / (med * back / 60):.1f} move={mv:+.2f}%"))
+    if st.basis and st.fut and st.cash and abs(st.fut[0] - st.cash[0]) <= BASIS_FRESH_SEC:
+        ref = next((b for s, b in st.basis if s <= sec - 300), None)
+        if ref is not None:
+            chg = st.basis[-1][1] - ref
+            if abs(chg) >= BASIS_CHG:
+                out.append(("BASIS_LEAD", "BUY" if chg > 0 else "SELL", f"basis_chg_5m={chg:+.3f}"))
+    if atp > 0 and hm >= VWAP_FROM:
+        dev = (ltp - atp) / atp * 100
+        if abs(dev) >= VWAP_DEV:
+            out.append(("VWAP_REVERT", "SELL" if dev > 0 else "BUY", f"dev_from_atp={dev:+.2f}%"))
+    if st.orb_hi and hm >= ORB_END:
+        if ltp >= st.orb_hi * (1 + ORB_BUFFER / 100):
+            out.append(("ORB_BREAK", "BUY", f"above opening high {st.orb_hi}"))
+        elif ltp <= st.orb_lo * (1 - ORB_BUFFER / 100):
+            out.append(("ORB_BREAK", "SELL", f"below opening low {st.orb_lo}"))
+    if prev_hl:
+        ph, pl = prev_hl
+        if ltp >= ph * (1 + PDHL_BUFFER / 100):
+            out.append(("PDH_PDL_BREAK", "BUY", f"above prev day high {ph}"))
+        elif ltp <= pl * (1 - PDHL_BUFFER / 100):
+            out.append(("PDH_PDL_BREAK", "SELL", f"below prev day low {pl}"))
+    if len(st.oi_hist) >= 2:
+        ref = next((x for x in st.oi_hist if x[0] <= sec - 900), None)
+        cur = st.oi_hist[-1]
+        if ref and ref[1] > 0 and ref[2] > 0:
+            oi_chg = (cur[1] - ref[1]) / ref[1] * 100
+            p_chg = (cur[2] - ref[2]) / ref[2] * 100
+            if oi_chg >= OI_CHG and abs(p_chg) >= OI_PRICE:
+                kind = "long buildup" if p_chg > 0 else "short buildup"
+                out.append(("OI_BUILDUP", "BUY" if p_chg > 0 else "SELL", f"{kind} oi15={oi_chg:+.2f}% fut15={p_chg:+.2f}%"))
+    if atp > 0 and hm >= VWAP_FROM:
+        if ltp >= atp * (1 + RECLAIM_BAND / 100) and sec - st.last_below <= 300:
+            out.append(("ATP_RECLAIM", "BUY", "crossed back above ATP"))
+        elif ltp <= atp * (1 - RECLAIM_BAND / 100) and sec - st.last_above <= 300:
+            out.append(("ATP_RECLAIM", "SELL", "lost ATP"))
+    if nifty is not None:
+        prev = _ago(st.hist, sec, 900)
+        if prev and prev[0] > 0:
+            rs = (ltp - prev[0]) / prev[0] * 100 - nifty
+            if rs >= RS_GAP and nifty <= 0:
+                out.append(("NIFTY_RS", "BUY", f"stock beats falling Nifty by {rs:+.2f}"))
+            elif rs <= -RS_GAP and nifty >= 0:
+                out.append(("NIFTY_RS", "SELL", f"stock lags rising Nifty by {rs:+.2f}"))
+    if sec % 1800 < 1 or (st.last_sec >= 0 and sec // 1800 != st.last_sec // 1800):
+        out.append(("CONTROL_LONG", "BUY", "baseline: buy every 30 min"))  # what plain buying would have done
+    return out
+
+
+def _prev_day_hl(day):
+    path = config.CORE_DB_PATH
+    if not os.path.exists(path):
+        return {}
+    c = sqlite3.connect(path, timeout=5.0)
+    try:
+        c.execute("PRAGMA query_only=ON")
+        d = c.execute("SELECT MAX(trade_date) FROM eod_bhavcopy WHERE trade_date < ?", (day,)).fetchone()[0]
+        return {s: (h, l) for s, h, l in c.execute("SELECT symbol, high, low FROM eod_bhavcopy WHERE trade_date = ?", (d,))} if d else {}
+    finally:
+        c.close()
+
+
+COLS = "id, ts, segment, symbol, ltp, cum_vol, atp, best_bid, best_ask, day_high, day_low, oi"
+
+
+class Scanner:
+    def __init__(self, prev_hl=None):
+        self.syms = collections.defaultdict(_Sym)
+        self.nifty_hist = []  # (sec, ltp), ~16 min
+        self.n15_cache = (None, None)  # (sec, nifty 15m change)
+        self.prev_hl = prev_hl or {}
+        self.events = []
+
+    def feed(self, row):
+        _id, ts, seg, sym, ltp, cv, atp, bid, ask, hi, lo, oi = row
+        if not _clean(seg, ltp, bid, ask, hi, lo):
+            return []
+        if seg == "INDEX":
+            sec = int(ts)
+            nh = self.nifty_hist
+            if not nh or nh[-1][0] != sec:
+                nh.append((sec, ltp))
+            else:
+                nh[-1] = (sec, ltp)
+            if len(nh) > 1300:
+                del nh[:len(nh) - 1000]
+            return []
+        st = self.syms[sym]
+        if seg == "FUT":
+            st.fut = (ts, ltp)
+            if oi > 0 and (not st.oi_hist or int(ts) - st.oi_hist[-1][0] >= 60):
+                st.oi_hist.append((int(ts), oi, ltp))
+                while st.oi_hist and st.oi_hist[0][0] < int(ts) - 1200:
+                    st.oi_hist.popleft()
+            return []
+        st.cash = (ts, ltp)
+        sec = int(ts)
+        if st.fut and abs(st.fut[0] - ts) <= BASIS_FRESH_SEC:
+            b = (st.fut[1] - ltp) / ltp * 100
+            if st.basis and st.basis[-1][0] == sec:
+                st.basis[-1] = (sec, b)
+            else:
+                st.basis.append((sec, b))
+            while st.basis and st.basis[0][0] < sec - 400:
+                st.basis.popleft()
+        if sec == st.last_sec:
+            st.hist[-1] = (sec, ltp, cv, atp)
+            return []
+        st.hist.append((sec, ltp, cv, atp))
+        if len(st.hist) > 2400:
+            del st.hist[:len(st.hist) - 1950]
+        minute = sec // 60
+        if st.last_min is None:
+            st.last_min, st.last_min_cv = minute, cv
+        elif minute > st.last_min:
+            if minute == st.last_min + 1 and cv >= st.last_min_cv:
+                st.min_vols.append(cv - st.last_min_cv)
+                while len(st.min_vols) > 30:
+                    st.min_vols.popleft()
+                st.med = statistics.median(st.min_vols) if len(st.min_vols) >= 10 else None
+            st.last_min, st.last_min_cv = minute, cv
+        if self.n15_cache[0] != sec:
+            n15, nh = None, self.nifty_hist
+            if nh and nh[-1][0] >= sec - 5:
+                j = bisect.bisect_right(nh, sec - 900, key=lambda x: x[0]) - 1
+                n15 = (nh[-1][1] - nh[j][1]) / nh[j][1] * 100 if j >= 0 and nh[j][1] else None
+            self.n15_cache = (sec, n15)
+        n15 = self.n15_cache[1]
+        fired = []
+        for probe, d, info in _probes(st, sec, ltp, cv, atp, self.prev_hl.get(sym), n15):
+            gap = 10**9 if probe in ONCE_PER_DAY else COOLDOWN_SEC
+            if ts - st.fired.get(probe, -1e12) >= gap:
+                st.fired[probe] = ts
+                ev = {"ts": ts, "symbol": sym, "probe": probe, "dir": d, "entry": ltp, "info": info}
+                self.events.append(ev)
+                fired.append(ev)
+        st.last_sec = sec
+        return fired
+
+
+def scan(conn, start_ts=None, end_ts=None, symbols=None, prev_hl=None):
+    where, args = ["1=1"], []
+    if start_ts:
+        where.append("ts >= ?"); args.append(start_ts)
+    if end_ts:
+        where.append("ts <= ?"); args.append(end_ts)
+    if symbols:
+        where.append(f"(symbol IN ({','.join('?' * len(symbols))}) OR segment = 'INDEX')"); args += symbols
+    sc = Scanner(prev_hl)
+    for row in conn.execute(f"SELECT {COLS} FROM ticks WHERE {' AND '.join(where)} ORDER BY ts, id", args):
+        sc.feed(row)
+    return sc.events
+
+
+def outcome(conn, ev):
+    rows = conn.execute(
+        "SELECT ts, ltp, best_bid, best_ask, day_high, day_low FROM ticks WHERE segment='CASH' AND symbol=? AND ts > ? AND ts <= ? ORDER BY ts",
+        (ev["symbol"], ev["ts"], ev["ts"] + max(HORIZONS))).fetchall()
+    sign = 1 if ev["dir"] == "BUY" else -1
+    e = ev["entry"]
+    path = [(t, (p - e) / e * 100 * sign) for t, p, b, a, hi, lo in rows if _clean("CASH", p, b, a, hi, lo)]
+    res = {}
+    for h in HORIZONS:
+        pts = [r for t, r in path if t <= ev["ts"] + h]
+        complete = path and path[-1][0] >= ev["ts"] + h * 0.9
+        res[f"ret_{h}s"] = round(pts[-1], 3) if (pts and complete) else None
+    res["mfe"] = round(max((r for _, r in path), default=0.0), 3)
+    res["mae"] = round(min((r for _, r in path), default=0.0), 3)
+    res["tp_first"] = None
+    for _, r in path:
+        if r >= TARGET_PCT:
+            res["tp_first"] = 1
+            break
+        if r <= -STOP_PCT:
+            res["tp_first"] = 0
+            break
+    return res
+
+
+def summarize(events):
+    by = collections.defaultdict(list)
+    for e in events:
+        by[e["probe"]].append(e)
+    lines = []
+    hdr = (f"{'probe':14} {'n':>4} | {'win5m':>6} {'avg1m':>7} {'avg5m':>7} {'avg15m':>7} {'net5m':>7} | "
+           f"{'mfe':>6} {'mae':>6} | {'tp>sl':>6} (n)")
+    for probe, evs in sorted(by.items()):
+        def avg(k):
+            v = [e[k] for e in evs if e[k] is not None]
+            return (sum(v) / len(v) * 100, len(v)) if v else (None, 0)  # in bps
+        r5 = [e["ret_300s"] for e in evs if e["ret_300s"] is not None]
+        win = (sum(1 for r in r5 if r > 0) / len(r5) * 100) if r5 else None
+        a1, a5, a15 = avg("ret_60s")[0], avg("ret_300s")[0], avg("ret_900s")[0]
+        tp = [e["tp_first"] for e in evs if e["tp_first"] is not None]
+        f = lambda x, w=7: f"{x:{w}.1f}" if x is not None else f"{'-':>{w}}"
+        lines.append(f"{probe:14} {len(evs):4} | {f(win, 6)} {f(a1)} {f(a5)} {f(a15)} {f(a5 - COST_BPS if a5 is not None else None)} | "
+                     f"{f(sum(e['mfe'] for e in evs) / len(evs) * 100, 6)} {f(sum(e['mae'] for e in evs) / len(evs) * 100, 6)} | "
+                     f"{f(sum(tp) / len(tp) * 100 if tp else None, 6)} ({len(tp)})")
+    return hdr, lines, by
+
+
+KEYS = ["time", "symbol", "probe", "dir", "entry", "info", "ret_60s", "ret_300s", "ret_900s", "mfe", "mae", "tp_first"]
+
+
+def _print_table(day, events, title=""):
+    hdr, lines, _ = summarize(events)
+    print(f"\n=== {title}{day} | returns in bps (1 bps = 0.01%), direction-adjusted | net5m = avg5m - {COST_BPS} bps cost ===")
+    print(hdr)
+    for l in lines:
+        print(l)
+
+
+def _save_signals(path, events):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=KEYS)
+        w.writeheader()
+        for e in sorted(events, key=lambda x: x["ts"]):
+            w.writerow({**{k: e.get(k) for k in KEYS}, "time": dt.datetime.fromtimestamp(e["ts"], IST).strftime("%H:%M:%S")})
+
+
+def _append_summary(day, events):
+    _, _, by = summarize(events)
+    summ = os.path.join(OUT_DIR, "summary.csv")
+    new = not os.path.exists(summ)
+    with open(summ, "a", newline="") as fh:
+        w = csv.writer(fh)
+        if new:
+            w.writerow(["day", "probe", "n", "win5m_pct", "avg5m_bps", "avg15m_bps", "tp_before_sl_pct"])
+        for probe, evs in sorted(by.items()):
+            r5 = [e["ret_300s"] for e in evs if e["ret_300s"] is not None]
+            r15 = [e["ret_900s"] for e in evs if e["ret_900s"] is not None]
+            tp = [e["tp_first"] for e in evs if e["tp_first"] is not None]
+            w.writerow([day, probe, len(evs),
+                        round(sum(r > 0 for r in r5) / len(r5) * 100, 1) if r5 else "",
+                        round(sum(r5) / len(r5) * 100, 1) if r5 else "",
+                        round(sum(r15) / len(r15) * 100, 1) if r15 else "",
+                        round(sum(tp) / len(tp) * 100, 1) if tp else ""])
+    return summ
+
+
+def live(db_path, day, symbols, refresh_sec, catchup_min=LIVE_CATCHUP_MIN):
+    import time
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    conn.execute("PRAGMA query_only=ON")  # read-only: safe while the recorder writes
+    sc = Scanner(_prev_day_hl(day))
+    want = set(symbols) if symbols else None
+    done = set()  # done = events whose 15-min outcome is final
+    # opening range straight from SQL (no need to replay the whole morning)
+    orb_end = dt.datetime.fromisoformat(f"{day}T{ORB_END}:00").replace(tzinfo=IST).timestamp()
+    for sym, hi, lo in conn.execute(
+            "SELECT symbol, MAX(ltp), MIN(ltp) FROM ticks WHERE segment='CASH' AND ts < ? AND ltp > 0 "
+            "AND NOT (best_bid > 0 AND best_ask > 0 AND best_ask < best_bid) GROUP BY symbol", (orb_end,)):
+        sc.syms[sym].orb_hi, sc.syms[sym].orb_lo = hi, lo
+    if catchup_min > 0:
+        cut = time.time() - catchup_min * 60
+        first = conn.execute("SELECT MIN(id) FROM ticks WHERE ts >= ?", (cut,)).fetchone()[0]
+        last_id = (first - 1) if first else (conn.execute("SELECT COALESCE(MAX(id), 0) FROM ticks").fetchone()[0])
+    else:
+        last_id = 0  # whole day from 09:15
+    out_file = os.path.join(OUT_DIR, f"signals_{day}_live.csv")
+
+    def pull(quiet):
+        nonlocal last_id
+        n, t_start, next_note = 0, time.time(), 1_000_000
+        while True:
+            rows = conn.execute(f"SELECT {COLS} FROM ticks WHERE id > ? ORDER BY id LIMIT 50000", (last_id,)).fetchall()
+            if not rows:
+                return n
+            if quiet and n >= next_note:
+                next_note += 1_000_000
+                print(f"[LIVE]   ... {n:,} ticks read, up to {dt.datetime.fromtimestamp(rows[0][1], IST):%H:%M:%S} "
+                      f"({n / max(1e-9, time.time() - t_start):,.0f}/s)", flush=True)
+            for row in rows:
+                if want and row[2] != "INDEX" and row[3] not in want:
+                    continue
+                for ev in sc.feed(row):
+                    if not quiet:
+                        t = dt.datetime.fromtimestamp(ev["ts"], IST).strftime("%H:%M:%S")
+                        print(f"[{t}] NEW {ev['probe']:14} {ev['dir']:4} {ev['symbol']:12} @ {ev['entry']:<10} {ev['info']}")
+            last_id = rows[-1][0]
+            n += len(rows)
+
+    def score():
+        now = time.time()
+        for i, ev in enumerate(sc.events):
+            if i in done or now < ev["ts"] + 60:
+                continue
+            ev.update(outcome(conn, ev))
+            if now >= ev["ts"] + max(HORIZONS) + 5:
+                done.add(i)
+        for ev in sc.events:  # not yet measured -> blank, not counted
+            for k in ("ret_60s", "ret_300s", "ret_900s", "tp_first"):
+                ev.setdefault(k, None)
+            ev.setdefault("mfe", 0.0)
+            ev.setdefault("mae", 0.0)
+
+    span = f"the last {catchup_min} min" if catchup_min > 0 else "the whole day from 09:15"
+    print(f"[LIVE] {db_path} | catching up on {span} ...", flush=True)
+    caught = pull(quiet=True)
+    print(f"[LIVE] caught up ({caught:,} ticks, {len(sc.events)} signals so far). New signals print as they fire; "
+          f"scoreboard every {refresh_sec}s. Ctrl+C to stop.")
+    next_board = 0.0
+    try:
+        while True:
+            pull(quiet=False)
+            if time.time() >= next_board:
+                score()
+                ready = [e for e in sc.events if e.get("ret_60s") is not None]
+                _print_table(day, ready, title=f"LIVE {dt.datetime.now(IST):%H:%M:%S} | {len(ready)}/{len(sc.events)} measured | ")
+                next_board = time.time() + refresh_sec
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print("\n[LIVE] stopping, final scoring ...")
+    score()
+    conn.close()
+    _save_signals(out_file, sc.events)
+    print(f"[LIVE] saved {out_file} (summary.csv is updated only by the evening run)")
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    opts = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
+    is_live = "--live" in sys.argv
+    if is_live:
+        db_path = args[0] if args else os.path.join(config.RECORDINGS_DIR, f"ticks_{dt.datetime.now(IST):%Y-%m-%d}.db")
+    else:
+        db_path = args[0] if args else sorted(f for f in os.listdir(config.RECORDINGS_DIR) if f.startswith("ticks_"))[-1]
+    if not os.path.isabs(db_path) and not os.path.exists(db_path):
+        db_path = os.path.join(config.RECORDINGS_DIR, db_path)
+    if not os.path.exists(db_path):
+        raise SystemExit(f"{db_path} not found - is record_today.py running?")
+    m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(db_path))
+    day = m.group(0) if m else "unknown"
+    to_ts = lambda hm: dt.datetime.fromisoformat(f"{day}T{hm}:00").replace(tzinfo=IST).timestamp() if hm and m else None
+    symbols = [s.strip().upper() for s in opts.get("symbols", "").split(",") if s.strip()] or None
+
+    if is_live:
+        if not m:
+            day = dt.datetime.now(IST).date().isoformat()
+        live(db_path, day, symbols, int(opts.get("every", 300)), int(opts.get("catchup", LIVE_CATCHUP_MIN)))
+        return
+
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    conn.execute("PRAGMA query_only=ON")  # read-only: safe while the recorder writes
+    print(f"[LAB] {db_path} | day {day} | scanning ...")
+    events = scan(conn, to_ts(opts.get("start")), to_ts(opts.get("end")), symbols, _prev_day_hl(day))
+    print(f"[LAB] {len(events)} signals, measuring what happened next ...")
+    for ev in events:
+        ev.update(outcome(conn, ev))
+    conn.close()
+
+    _print_table(day, events)
+    print("\nwin5m = % of signals in profit after 5 min | tp>sl = % that hit +"
+          f"{TARGET_PCT}% before -{STOP_PCT}% | compare every probe with CONTROL_LONG")
+    sig_file = os.path.join(OUT_DIR, f"signals_{day}.csv")
+    _save_signals(sig_file, events)
+    summ = _append_summary(day, events)
+    print(f"\n[LAB] saved {sig_file} and appended {summ}")
+
+
+if __name__ == "__main__":
+    main()

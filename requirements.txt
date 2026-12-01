@@ -1,0 +1,4 @@
+kotakneoapi==3.0.13
+pyotp
+python-dotenv
+requests

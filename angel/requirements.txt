@@ -1,0 +1,6 @@
+smartapi-python==1.5.5
+websocket-client
+logzero
+pyotp
+python-dotenv
+requests

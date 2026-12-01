@@ -6,7 +6,11 @@ REPLAY_SPEED = 1.0
 
 MARKET_OPEN = "09:15"
 MARKET_CLOSE = "15:15"  # Gemini: 15:15 until 2026-12-04; set manually to "15:30" from 2026-12-07
+SIGNAL_START = "09:25"
 SIGNAL_END = "15:00"    # Gemini: 15:00 until 2026-12-04; set manually to "15:10" from 2026-12-07
+BASE_MIN_SCORE = 85.0
+TIGHT_MIN_SCORE = 90.0
+DAILY_MAX_ALERTS = 5
 SHUTDOWN_TIME = "15:35"
 
 BATCH_SIZE = 60

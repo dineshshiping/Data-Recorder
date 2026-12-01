@@ -87,6 +87,57 @@ def _print_pulse(ts, mode, nifty, latest, stats, ticks_win, qsize, start_wall):
     )
 
 
+WATCH_SEC = 10.0          # --watch: status line every 10 wall-clock seconds
+WATCH_REJECT_REPEAT = 60.0  # --watch: same symbol + same reject reason printed at most once per 60s (data time)
+
+
+def _rss_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return -1
+
+
+def _print_watch_status(data_ts, total_ticks, tps, qsize, stats, pending):
+    t_str = dt.datetime.fromtimestamp(data_ts, config.IST).strftime("%H:%M:%S") if data_ts else "--:--:--"
+    hold = ", ".join(f"{s}({int(data_ts - st['start_ts'])}s)" for s, st in pending.items()) or "-"
+    print(
+        f"[WATCH] data {t_str} | ticks {total_ticks:,} ({tps:,.0f}/s) | queue {qsize:,} | RAM {_rss_mb()} MB | "
+        f"alerts {stats['alerts_sent']}/{stats['quota_max']} | hold: {hold} | rejects {sum(stats['rejects'].values()):,}",
+        flush=True,
+    )
+
+
+def _print_watch_events(sym, cand, snap, alert, sniper, before_pending, before_rejects, last_rej):
+    # read-only view of the sniper state before/after one evaluate() call; changes nothing
+    t = dt.datetime.fromtimestamp(snap["ts"], config.IST).strftime("%H:%M:%S")
+    after = sniper._pending
+    new_r = [k for k, v in sniper._rejects.items() if v != before_rejects.get(k, 0)]
+    for s in before_pending - set(after) - {sym}:
+        why = "STALE (no tick for >65s)" if "G6_ABORT_STALE" in new_r else f"EVICTED (slot taken by {sym})"
+        print(f"[{t}] ✖ ABORT   {s:<12} {why}", flush=True)
+    own = [r for r in new_r if r != "G6_ABORT_STALE"]
+    if alert:
+        print(f"[{t}] ✅ ALERT   {sym:<12} {alert['direction']} {alert['pattern_type']} score {alert['score']:.1f}", flush=True)
+    elif sym in after and sym not in before_pending:
+        st = after[sym]
+        c = st["candidate"]
+        print(f"[{t}] ⏳ HOLD    {sym:<12} {c['direction']} {c['pattern_type']} score {st['init_score']:.1f} "
+              f"@ {st['trigger_price']:.2f} (20s check)", flush=True)
+    elif sym in before_pending and sym not in after:
+        print(f"[{t}] ✖ ABORT   {sym:<12} {','.join(own) or '?'}", flush=True)
+    elif cand and own:
+        for r in own:
+            key = (sym, r)
+            if snap["ts"] - last_rej.get(key, -1e18) >= WATCH_REJECT_REPEAT:
+                last_rej[key] = snap["ts"]
+                print(f"[{t}] · reject  {sym:<12} {cand['direction']} {cand['pattern_type']} -> {r}", flush=True)
+
+
 def _update_nifty(snap, nifty):
     # never use day_chg_pct here: it carries the overnight gap; fall back to 5m, then 0
     c15, c5 = snap["c15m"], snap["c5m"]
@@ -102,7 +153,7 @@ def _update_nifty(snap, nifty):
     })
 
 
-def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_filter=None):
+def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_filter=None, watch=False):
     is_live = (mode == "LIVE")
     shutdown_hhmm = getattr(config, "SHUTDOWN_TIME", "15:35")
     if is_live and _now_ist().strftime("%H:%M") >= shutdown_hhmm:
@@ -158,6 +209,10 @@ def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_fi
     total_ticks = 0
     disconnected_at = None
     warned_disconnect = False
+    last_watch_wall = time.monotonic()
+    last_watch_ticks = 0
+    last_data_ts = 0.0
+    watch_last_rej = {}
 
     notifier.start()
     try:
@@ -204,6 +259,12 @@ def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_fi
             # Normal TICK event
             total_ticks += 1
             ticks_since_pulse += 1
+            last_data_ts = ev["ts"]
+            if watch and (time.monotonic() - last_watch_wall) >= WATCH_SEC:
+                now_w = time.monotonic()
+                tps_w = (total_ticks - last_watch_ticks) / max(1e-6, now_w - last_watch_wall)
+                _print_watch_status(last_data_ts, total_ticks, tps_w, tick_queue.qsize(), sniper.get_stats(), sniper._pending)
+                last_watch_wall, last_watch_ticks = now_w, total_ticks
             if writer:
                 writer.add(ev)
             if ev["segment"] == "FUT":
@@ -221,7 +282,11 @@ def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_fi
                 _update_nifty(snap, nifty)
             else:
                 cand = detector.detect(snap, rep)
+                if watch:
+                    before_pending, before_rejects = set(sniper._pending), dict(sniper._rejects)
                 alert = sniper.evaluate(cand, snap, rep, nifty, snap["ts"])
+                if watch:
+                    _print_watch_events(sym, cand, snap, alert, sniper, before_pending, before_rejects, watch_last_rej)
                 if alert:
                     alert_queue.put(alert)
 
@@ -264,6 +329,8 @@ if __name__ == "__main__":
     p.add_argument("--start", dest="start_hhmm", default=None, help="Replay start HH:MM IST")
     p.add_argument("--end", dest="end_hhmm", default=None, help="Replay end HH:MM IST")
     p.add_argument("--symbols", default=None, help="Comma-separated symbols for replay")
+    p.add_argument("--watch", action="store_true",
+                   help="Show progress on screen: status line every 10s + every 20s hold / abort / reject / alert")
     args = p.parse_args()
     syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
-    run(args.mode, args.replay_db, args.speed, args.start_hhmm, args.end_hhmm, syms)
+    run(args.mode, args.replay_db, args.speed, args.start_hhmm, args.end_hhmm, syms, watch=args.watch)

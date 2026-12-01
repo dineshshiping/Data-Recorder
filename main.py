@@ -163,6 +163,7 @@ def run(mode, replay_db=None, speed=None, start_hhmm=None, end_hhmm=None, sym_fi
     try:
         feed.start()
         signal.signal(signal.SIGINT, lambda *_: stop.update(flag=True))
+        signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))  # VPS kill / reboot: flush buffered ticks
         if is_live:
             notifier.send_system_msg(f"🟢 Nifty 200 Sniper Scanner ONLINE ({len(token_to_info)} tokens).")
 

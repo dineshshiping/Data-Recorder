@@ -21,6 +21,7 @@ MAX_DAY_CHG_PCT = getattr(config, "MAX_DAY_CHG_PCT", 3.5)
 BURST_WINDOW_SEC = 300.0
 BURST_MAX_ALERTS = 2
 MAX_PENDING_SLOTS = 3
+ABORT_COOLDOWN_SEC = 60.0  # a setup aborted in the 20s hold cannot re-enter for 60s (whipsaw)
 
 
 def _hhmm_int(s):
@@ -82,6 +83,7 @@ class SniperFilter:
         self._alerts_sent = 0
         self._aborts = 0
         self._rejects = {}       # reason -> count (for calibration audit)
+        self._abort_cd = {}      # symbol -> ts until which a new pending entry is blocked
 
     def _reject(self, reason):
         self._rejects[reason] = self._rejects.get(reason, 0) + 1
@@ -459,6 +461,7 @@ class SniperFilter:
         if slip > max(0.25 * atr, trig * 0.0015):
             del self._pending[sym]
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_ABORT_SLIP")
 
         # Early Abort 2: lost ATP (skip for non-ATP Absorption reversals)
@@ -466,12 +469,14 @@ class SniperFilter:
         if need_atp and atp > 0 and ((ltp < atp) if is_buy else (ltp > atp)):
             del self._pending[sym]
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_ABORT_ATP")
 
         # Early Abort 3: runaway chase guard
         if (is_buy and p["atp_gap_atr"] > RUNAWAY_ATP_ATR) or ((not is_buy) and p["atp_gap_atr"] < -RUNAWAY_ATP_ATR):
             del self._pending[sym]
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_ABORT_RUNAWAY")
 
         # Still holding inside the 20s window
@@ -486,12 +491,14 @@ class SniperFilter:
         err = self._check_time_and_spread(snap, ts)
         if err:
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject(f"G6_FINAL_{err}")
 
         # Prune 5m burst window and enforce max 2 alerts per 5 minutes
         self._recent_5m = [t for t in self._recent_5m if (ts - t) < BURST_WINDOW_SEC]
         if len(self._recent_5m) >= BURST_MAX_ALERTS:
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("BURST_CAP_5M")
 
         ptype = cand["pattern_type"]
@@ -499,12 +506,14 @@ class SniperFilter:
             bad_oi = ("SHORT_COVERING", "SHORT_BUILDUP") if is_buy else ("LONG_UNWINDING", "LONG_BUILDUP")
             if p["oi_regime"] in bad_oi:
                 self._aborts += 1
+                self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
                 return self._reject(f"G6_FINAL_OI_{p['oi_regime']}")
 
         if (is_buy and snap["day_chg_pct"] > MAX_DAY_CHG_PCT + 0.5) or (
             (not is_buy) and snap["day_chg_pct"] < -(MAX_DAY_CHG_PCT + 0.5)
         ):
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_FINAL_DAY_EXT")
 
         dir_clv = p["clv_15m"] if ptype == "STEALTH_TREND" else p["clv_5m"]
@@ -512,12 +521,14 @@ class SniperFilter:
         min_final_clv = 0.72 if ptype == "EXPLOSIVE" else (0.68 if ptype == "STEALTH_TREND" else 0.65)
         if dir_clv < min_final_clv:
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_FINAL_CLV")
 
         n_15m, _ = _nifty_changes(nifty_state)
         rs_15m = _stock_15m_chg(snap) - n_15m
         if (is_buy and n_15m < -0.20 and rs_15m < 0.80) or ((not is_buy) and n_15m > 0.20 and rs_15m > -0.80):
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_FINAL_NIFTY")
 
         # a divergence seen during the hold keeps its credit: price moving out of the lower/upper
@@ -527,11 +538,13 @@ class SniperFilter:
         min_req = self._active_min_score() - HYSTERESIS_PTS
         if score < min_req:
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("G6_FINAL_SCORE")
 
         alert = self._build_trade_plan(cand, snap, p, score, breakdown, ts)
         if alert is None:
             self._aborts += 1
+            self._abort_cd[sym] = ts + ABORT_COOLDOWN_SEC
             return self._reject("SL_MAX_RISK_EXCEEDED")
 
         # Confirmed A+ Trade Alert
@@ -566,6 +579,8 @@ class SniperFilter:
             return self._reject("DAILY_CAP")
         if self._in_cooldown(sym, candidate["direction"], now_ts):
             return self._reject("COOLDOWN")
+        if now_ts < self._abort_cd.get(sym, 0.0):
+            return self._reject("ABORT_COOLDOWN")
 
         # 3. 5 Hard Safety Guards
         err = self._check_hard_guards(candidate, candle_snap, pressure, nifty_state, now_ts)
@@ -573,9 +588,12 @@ class SniperFilter:
             return self._reject(err)
 
         # 4. 0-100 Confluence Score
-        score, _ = self._compute_score(candidate, candle_snap, pressure, nifty_state)
+        score, breakdown = self._compute_score(candidate, candle_snap, pressure, nifty_state)
         if score < self._active_min_score():
             return self._reject("SCORE_BELOW_MIN")
+        # a setup whose stop is already too wide must not take (or evict from) a pending slot
+        if self._build_trade_plan(candidate, candle_snap, pressure, score, breakdown, now_ts) is None:
+            return self._reject("SL_MAX_RISK_PRECHECK")
 
         # 5. Enter Guard 6 (20s Hold State Machine); cap concurrent pending slots by score
         if len(self._pending) >= MAX_PENDING_SLOTS:

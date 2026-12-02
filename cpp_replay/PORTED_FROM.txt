@@ -1,0 +1,5 @@
+# sha256 of the Python files this C++ port follows (git fdaf7a8). plan.py warns if they change.
+9ab77ff1113505bc80becf19bcec79204f53ccd92064fe1477baf2760d3247b3  candle_engine.py
+eb5937bd31dff3e6d931b60833d60ec895d04f2521168aa666a3f5579234c3d5  pressure_engine.py
+76da263a752fe37c1ee90aa62ead0d977b8b135b7fd62e8671e1c862346dd515  pattern_detector.py
+30d774efba6f2a8f1d2c8a9895751108279d080016f83403dc8fd98a0c1fd5ef  sniper_filter.py

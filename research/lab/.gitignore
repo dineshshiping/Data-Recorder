@@ -1,0 +1,6 @@
+*.pkl
+n200.csv
+rec/
+yf/
+__pycache__/
+*.txt

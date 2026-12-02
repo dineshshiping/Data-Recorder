@@ -1,0 +1,6 @@
+# NSE trading holidays, one date per line (YYYY-MM-DD). Lines starting with # are ignored.
+# install.sh copies this file to deploy/holidays.txt; add dates there from the official NSE holiday list:
+#   https://www.nseindia.com/resources/exchange-communication-holidays
+# On a day not listed here the recorder still starts, logs in and records nothing (harmless).
+# Example:
+# 2026-12-25

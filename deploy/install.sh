@@ -2,6 +2,7 @@
 # One-time setup of automatic daily recording (systemd). Run as root from anywhere:
 #   bash deploy/install.sh                 recording (Mon-Fri 08:58 IST + after every reboot) + evening job (18:45 IST)
 #   bash deploy/install.sh --with-orb-paper  also ORB SELL paper alerts (Mon-Fri 09:20 IST, needs: pip install yfinance pandas)
+#   bash deploy/install.sh --with-momentum   also momentum paper tracker (Mon-Fri 19:00 IST); both flags can be combined
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(dirname "$HERE")"
@@ -68,7 +69,7 @@ WantedBy=timers.target
 EOF
 
 TIMERS="data-recorder.timer data-recorder-eod.timer"
-if [ "${1:-}" = "--with-orb-paper" ]; then
+if [ "${1:-}" = "--with-orb-paper" ] || [ "${2:-}" = "--with-orb-paper" ]; then
     "$PY" -c "import yfinance, pandas" 2>/dev/null || { echo "first run: $PY -m pip install yfinance pandas"; exit 1; }
     unit orb-paper.service <<EOF
 [Unit]
@@ -98,6 +99,36 @@ EOF
     TIMERS="$TIMERS orb-paper.timer"
 fi
 
+if [ "${1:-}" = "--with-momentum" ] || [ "${2:-}" = "--with-momentum" ]; then
+    "$PY" -c "import yfinance, pandas" 2>/dev/null || { echo "first run: $PY -m pip install yfinance pandas"; exit 1; }
+    unit momentum-paper.service <<EOF
+[Unit]
+Description=Momentum portfolio paper tracker (research/momentum, no orders)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=$RUN_USER
+WorkingDirectory=$REPO
+ExecStart=$PY -u $REPO/research/momentum/momentum.py track --telegram
+StandardOutput=append:$REPO/logs/momentum.log
+StandardError=append:$REPO/logs/momentum.log
+EOF
+    unit momentum-paper.timer <<EOF
+[Unit]
+Description=Momentum paper tracker Mon-Fri 19:00 IST (logs new picks every ~21 trading days)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 19:00:00 Asia/Kolkata
+Persistent=true
+Unit=momentum-paper.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    TIMERS="$TIMERS momentum-paper.timer"
+fi
+
 if command -v systemd-analyze >/dev/null; then
     systemd-analyze calendar "Mon..Fri *-*-* 08:58:00 Asia/Kolkata" | grep -E "Next elapse|in UTC" || true
 fi
@@ -105,6 +136,6 @@ systemctl daemon-reload
 systemctl enable --now $TIMERS
 echo
 echo "[INSTALL] done. Next runs:"
-systemctl list-timers --all | grep -E "NEXT|data-recorder|orb-paper" || true
+systemctl list-timers --all | grep -E "NEXT|data-recorder|orb-paper|momentum-paper" || true
 timedatectl 2>/dev/null | grep -E "synchronized|NTP service" || true
 echo "Check any time with:  bash deploy/status.sh"

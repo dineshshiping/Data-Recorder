@@ -5,9 +5,9 @@ REPO="$(dirname "$HERE")"
 DAY="$(TZ=Asia/Kolkata date +%F)"
 echo "== now $(TZ=Asia/Kolkata date '+%a %F %H:%M:%S') IST"
 echo "== timers"
-systemctl list-timers --all 2>/dev/null | grep -E "NEXT|data-recorder|orb-paper" || echo "systemd timers not installed"
+systemctl list-timers --all 2>/dev/null | grep -E "NEXT|data-recorder|orb-paper|momentum-paper" || echo "systemd timers not installed"
 echo "== services"
-for s in data-recorder data-recorder-eod orb-paper; do
+for s in data-recorder data-recorder-eod orb-paper momentum-paper; do
     printf "  %-20s %s\n" "$s" "$(systemctl is-active "$s" 2>/dev/null)"
 done
 echo "== recorder process"

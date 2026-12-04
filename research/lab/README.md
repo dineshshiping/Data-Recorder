@@ -21,3 +21,20 @@ Files: `sim.py` = trade simulator (अगली candle के open पर entry;
 15:15 exit; खर्चा 0.05%)। `multi.py` = ORB SELL के लिए साझा helper। Train = पहले 40 दिन, Test = बाकी।
 
 सीमाएँ: Yahoo का VWAP exchange ATP जैसा पूरा नहीं; OI, CVD, EOD delivery नहीं; सिर्फ़ 54 दिन, बाज़ार का एक दौर।
+
+## दूसरा दौर (लंबा data)
+
+| Command | क्या करता है |
+|---|---|
+| `python part1.py` | ORB SELL पर Gemini के सुझाव: time-stop, बड़ा stop, Nifty regime |
+| `python part2.py` | Stocks in Play (gap 1.5–4% + भारी opening volume) |
+| `python nse_dl.py 2024-11-01 2026-12-01` | NSE bhavcopy + delivery → `bhav/*.csv` |
+| `python swing_feat.py` → `swing.py`, `swing2.py` | Delivery swing / BTST / dip-buy (split-bonus adjusted) |
+| `python eodtag.py` | Engine का EOD tag अगले दिन को predict करता है या नहीं |
+| `python dl_long.py daily hourly` | Yahoo 10 साल daily + 3 साल 1-घंटे वाला data |
+| `python dlab.py` → `dsearch.py` | 1,500 daily नियम, A (2017–21) / B (2022–24H1) / C (2024H2–26), आम शेयर से तुलना |
+| `python mom.py` | Momentum portfolio + random control |
+| `python hlab.py` → `hsearch.py` | 3 साल hourly पर intraday नियम (ORB, आख़िरी घंटा, gap) |
+| `python night.py`, `night_h.py` | Gainers का overnight उछाल (10 साल; 15:29 के असली भाव पर) |
+| `python perstock.py` → `perstock_eval.py` | हर शेयर का अलग नियम आगे टिकता है या नहीं |
+| `python volgroup.py` | Volatility समूह (कम/मध्यम/ज़्यादा) के हिसाब से नियम |

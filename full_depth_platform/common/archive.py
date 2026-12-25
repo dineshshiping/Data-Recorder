@@ -20,6 +20,13 @@ def digest(path: Path):
     return h.hexdigest()
 
 
+def managed_file(root: Path, path: Path) -> bool:
+    if path.is_symlink() or not path.is_file(): return False
+    try: path.resolve().relative_to(root.resolve())
+    except ValueError: return False
+    return True
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("recordings", type=Path)
@@ -29,10 +36,12 @@ def main():
     for db in sorted(a.recordings.glob("*_full_????-??-??.db")):
         try: day = dt.date.fromisoformat(db.stem[-10:])
         except ValueError: continue
+        if not managed_file(a.recordings, db):
+            print("KEEP (DB is not a regular managed file):", db.name); continue
         if day >= cutoff: continue
         gz, mp = Path(str(db) + ".gz"), db.with_suffix(".manifest.json")
-        if not (gz.exists() and mp.exists()):
-            print("KEEP (missing gzip/manifest):", db.name); continue
+        if not mp.exists():
+            print("KEEP (missing manifest):", db.name); continue
         m = json.loads(mp.read_text())
         try:
             lock = SessionLock(db, blocking=False).acquire()
@@ -41,17 +50,33 @@ def main():
         try:
             if m.get("sha256") != digest(db):
                 print("KEEP (DB changed after finalization):", db.name); continue
-            if m.get("gzip_sha256") != digest(gz):
-                print("KEEP (gzip checksum mismatch):", db.name); continue
-            try:
-                with gzip.open(gz, "rb") as f:
-                    while f.read(8 * 1024 * 1024): pass
-            except Exception as e:
-                print("KEEP (gzip corrupt):", db.name, e); continue
+            archived = None
+            has_parquet_manifest = "parquet" in m
+            parquet = m.get("parquet") or {}
+            required = ("ticks", "depth", "summary_1m", "feed_events", "session_meta")
+            if has_parquet_manifest:
+                if not all(k in parquet for k in required):
+                    print("KEEP (incomplete Parquet manifest):", db.name); continue
+                good = True
+                for k in required:
+                    meta = parquet[k]
+                    f = a.recordings / Path(meta["file"]).name
+                    if not managed_file(a.recordings, f) or digest(f) != meta.get("sha256"):
+                        print("KEEP (Parquet missing/unsafe/checksum mismatch):", f.name); good = False; break
+                if good: archived = "verified Parquet/Zstd"
+            elif managed_file(a.recordings, gz) and m.get("gzip_sha256") == digest(gz):
+                try:
+                    with gzip.open(gz, "rb") as f:
+                        while f.read(8 * 1024 * 1024): pass
+                    archived = gz.name
+                except Exception as e:
+                    print("KEEP (gzip corrupt):", db.name, e)
+            if not archived:
+                print("KEEP (no complete verified archive):", db.name); continue
             db.unlink()
             for suffix in ("-wal", "-shm"):
                 Path(str(db) + suffix).unlink(missing_ok=True)
-            print("ARCHIVED:", db.name, "->", gz.name)
+            print("ARCHIVED:", db.name, "->", archived)
         finally:
             lock.close()
 

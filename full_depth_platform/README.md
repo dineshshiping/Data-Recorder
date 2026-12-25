@@ -7,7 +7,7 @@ Kotak server: Kotak WebSocket -> kotak_full_YYYY-MM-DD.db -> localhost Data API
 Angel server: Angel WebSocket -> angel_full_YYYY-MM-DD.db -> localhost Data API
 ```
 
-Third/central server अभी नहीं है। भविष्य में वह दोनों APIs से incremental rows या पूरी verified `.db.gz` file ले सकेगा।
+Third/central server अभी नहीं है। भविष्य में वह दोनों APIs से incremental rows या पूरी verified Parquet/Zstd files ले सकेगा।
 Broker credentials अपने server से बाहर नहीं जाते। API का token broker MPIN/TOTP/API key से अलग है। कोई order endpoint नहीं है।
 
 ## क्या store होता है
@@ -19,9 +19,14 @@ Broker credentials अपने server से बाहर नहीं जा�
 - `session_meta`: counts, symbols, depth coverage, finalized/integrity status।
 
 Default `EVERY_PACKET` है: broker packet में depth हो तो पूरा snapshot लिखा जाता है। Index में order book नहीं होता।
+साथ में `depth_summary_1m` बनती है: OHLC/volume, time-weighted spread/book value/imbalance, packet p90/max spread,
+order update/cancel/refill candidates, estimated aggressor volume, liquidity-collapse और missing-data flag। Raw data authoritative रहता है।
 
-Sandbox benchmark: 100,000 tick+depth events 4.5 सेकंड में लिखे (लगभग 22,000 events/sec), DB 33.7 MB
-(लगभग 337 bytes/event, index सहित)। 60 लाख events का uncompressed अनुमान लगभग 2.0 GB है; असली depth/strings पर अलग हो सकता है।
+Market बंद होने पर पाँच lossless Parquet/Zstd-6 files बनती हैं: `ticks`, `depth`, `summary_1m`, `feed_events`, `session_meta`। Original SQLite INTEGER/REAL/TEXT
+values जस के तस रहते हैं; symbol/segment/token पर dictionary encoding रहती है। Row counts, integrity और SHA-256 verify होने के बाद manifest publish होती है।
+
+Integrated benchmark: 100,000 बदलते tick+depth events का SQLite 39.2 MB था; lossless Parquet files कुल 8.11 MB (4.84× छोटी),
+जिसमें ticks 1.60 MB, depth 6.22 MB और 3,400 minute summaries 0.29 MB थे। Export 2.1 सेकंड में हुआ।
 
 ### Broker reality
 
@@ -32,15 +37,16 @@ Sandbox benchmark: 100,000 tick+depth events 4.5 सेकंड में ल�
 
 ## Disk
 
-EVERY_PACKET depth भारी है: लगभग 1.5–4 GB प्रति trading day प्रति server का अनुमान। पहला पूरा दिन देखकर असली size मापें।
-कम से कम 500 GB, बेहतर 1 TB/server। 15:45 पर `.db.gz` बनती है, लेकिन uncompressed DB अपने-आप delete नहीं होती।
-पुरानी verified DB हटाकर compressed copy रखने के लिए:
+EVERY_PACKET SQLite लगभग 2 GB/day/server हो सकती है। Integrated Parquet/Zstd-6 benchmark में archive 4.84× छोटी थी;
+60 लाख events का अनुमान लगभग 450–550 MB/day/server (~115–140 GB/250 trading days) है। असली size पहले live दिन पर मापें।
+Recent 5 दिन SQLite रखें; verified Parquet archive बनने के बाद पुरानी DB हटाएँ:
 
 ```bash
 python -m full_depth_platform.common.archive /path/to/recordings --keep-days 5
 ```
 
-Compressed archive API `/file` से download हो सकती है; incremental query के लिए DB uncompressed चाहिए।
+Archive script DB तभी हटाती है जब सभी पाँच Parquet checksums manifest से मिलें। Incremental API के लिए recent
+SQLite चाहिए; पुराने पूरे data के लिए Parquet files API से download होंगी। 500 GB disk सुरक्षित शुरुआत है; 1 TB लंबी retention के लिए बेहतर।
 
 ## Kotak server setup
 
@@ -118,12 +124,18 @@ GET  /v1/sessions
 GET  /v1/sessions/YYYY-MM-DD/manifest
 GET  /v1/ticks?date=YYYY-MM-DD&after_id=0&limit=10000&symbol=SBIN
 GET  /v1/depth?date=YYYY-MM-DD&after_event_id=0&limit=5000&symbol=SBIN
-GET  /v1/sessions/YYYY-MM-DD/file            finalized DB या .db.gz
-POST /v1/sessions/YYYY-MM-DD/snapshot        live DB की consistent SQLite backup
+GET  /v1/depth-summary?date=YYYY-MM-DD&after_minute_ts=0&after_segment=&after_symbol=
+GET  /v1/sessions/YYYY-MM-DD/file                 optional finalized DB/.db.gz
+GET  /v1/sessions/YYYY-MM-DD/parquet/ticks
+GET  /v1/sessions/YYYY-MM-DD/parquet/depth
+GET  /v1/sessions/YYYY-MM-DD/parquet/summary_1m
+GET  /v1/sessions/YYYY-MM-DD/parquet/feed_events
+GET  /v1/sessions/YYYY-MM-DD/parquet/session_meta
+POST /v1/sessions/YYYY-MM-DD/snapshot             live DB की consistent SQLite backup
 GET  /v1/sessions/YYYY-MM-DD/snapshot
 ```
 
-Pagination: response का `next_after` अगली request में दें। पूर्ण दिन के करोड़ों JSON rows न खींचें; finalized `.db.gz` file लें।
+Pagination: response का `next_after` अगली request में दें। पूर्ण दिन के करोड़ों JSON rows न खींचें; तीन verified Parquet files लें।
 
 ## भविष्य में remote/third server
 
@@ -134,12 +146,13 @@ Pagination: response का `next_after` अगली request में दे�
 
 15:45 job:
 
-1. WAL checkpoint
-2. SQLite `integrity_check`
-3. Row counts + depth coverage
-4. external manifest JSON
-5. DB SHA-256
-6. `.db.gz`, gzip integrity check + SHA-256
+1. Recorder lock check + SQLite backup
+2. Standalone SQLite `integrity_check`
+3. Tick/depth/summary row counts
+4. Ticks, depth, summary, feed events और session metadata को chunked Parquet + Zstd-6 में export
+5. Parquet row-count reopen validation
+6. DB और तीनों Parquet files के SHA-256
+7. सभी artifacts तैयार होने के बाद manifest atomic publish
 
 चलती WAL database को सीधे copy न करें। Live copy के लिए API snapshot endpoint SQLite backup API इस्तेमाल करता है।
 
@@ -150,7 +163,8 @@ python -m pip install -r full_depth_platform/requirements.txt
 pytest -q full_depth_platform/tests
 ```
 
-Tests event-ID join, five-level normalization, exact DB rows, API authentication/pagination/snapshot, SQLite integrity और gzip restore जाँचते हैं।
+Tests event-ID join, five-level normalization, 1-minute summary, API auth/pagination/snapshot/Parquet download,
+SQLite atomic finalization और Parquet row counts/checksums जाँचते हैं।
 
 ## Uninstall (data नहीं मिटता)
 

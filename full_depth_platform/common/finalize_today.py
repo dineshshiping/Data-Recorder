@@ -17,7 +17,7 @@ def main():
         if path.with_suffix(".manifest.json").exists():
             continue
         try:
-            result = finalize(path, os.getenv("COMPRESS_FINAL", "1") == "1")
+            result = finalize(path, os.getenv("COMPRESS_FINAL", "0") == "1", os.getenv("EXPORT_PARQUET", "1") == "1")
             print(json.dumps(result, indent=2)); found += 1
         except BlockingIOError:
             print(f"SKIP active recorder: {path}")

@@ -43,6 +43,10 @@ def test_tick_and_depth_share_event_id(tmp_path):
     assert c.execute("select count(*) from ticks").fetchone()[0] == 1
     row = c.execute("select event_id,bid_price_1,bid_qty_1,bid_orders_1,ask_price_5,book_valid from depth5").fetchone()
     assert row == (eid, 1092.0, 100, 1, 1092.25, 1)
+    assert c.execute("select count(*) from depth_summary_1m").fetchone()[0] == 1
+    summary = c.execute("select packet_count,depth_packet_count,open,close,bid_value_top5_time_avg from depth_summary_1m").fetchone()
+    assert summary[0:4] == (1, 1, 1092.0, 1092.0)
+    assert summary[4] > 0
     assert c.execute("select event_type from feed_events").fetchone()[0] == "DISCONNECT"
     meta = c.execute("select source,tick_count,depth_count from session_meta").fetchone()
     assert meta == ("ANGEL", 1, 1)

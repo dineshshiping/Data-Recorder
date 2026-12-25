@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -16,18 +17,56 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from .writer import connect
 
 SOURCE = os.getenv("DATA_SOURCE", "unknown").lower()
 RECORDINGS_DIR = Path(os.environ.get("RECORDINGS_DIR", "recordings")).resolve()
+RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+RECORDINGS_DIR_FD = os.open(RECORDINGS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 FILE_PREFIX = os.getenv("FILE_PREFIX", f"{SOURCE}_full_")
 API_TOKEN = os.getenv("DATA_API_TOKEN", "")
 SNAPSHOT_DIR = Path(os.environ.get("SNAPSHOT_DIR", str(RECORDINGS_DIR / "snapshots"))).resolve()
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_LIMIT = int(os.getenv("API_MAX_ROWS", "50000"))
 SNAPSHOT_LOCK = threading.Lock()
+
+
+def verified_download(path: Path, expected_sha: str | None, expected_size: int | None = None):
+    """Open via dir_fd/O_NOFOLLOW, copy+hash once, then stream that immutable temporary descriptor."""
+    if Path(path.name).name != path.name:
+        raise HTTPException(409, "artifact name is unsafe")
+    if not expected_sha:
+        raise HTTPException(409, "artifact checksum is missing from manifest")
+    try: fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=RECORDINGS_DIR_FD)
+    except OSError: raise HTTPException(409, "artifact is missing, unsafe, or a symlink")
+    src = os.fdopen(fd, "rb")
+    st = os.fstat(src.fileno())
+    if not stat.S_ISREG(st.st_mode) or (expected_size is not None and st.st_size != int(expected_size)):
+        src.close(); raise HTTPException(409, "artifact type/size does not match manifest")
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    frozen = tempfile.TemporaryFile(dir=SNAPSHOT_DIR)
+    h = hashlib.sha256()
+    try:
+        while True:
+            block = src.read(8 * 1024 * 1024)
+            if not block: break
+            h.update(block); frozen.write(block)
+    finally:
+        src.close()
+    if not hmac.compare_digest(h.hexdigest(), expected_sha):
+        frozen.close(); raise HTTPException(409, "artifact checksum does not match manifest")
+    frozen.seek(0)
+    def body():
+        try:
+            while True:
+                block = frozen.read(8 * 1024 * 1024)
+                if not block: break
+                yield block
+        finally: frozen.close()
+    headers = {"Content-Length": str(st.st_size), "Content-Disposition": f'attachment; filename="{path.name}"'}
+    return StreamingResponse(body(), media_type="application/octet-stream", headers=headers)
 
 if len(API_TOKEN) < 32:
     raise RuntimeError("DATA_API_TOKEN must be at least 32 characters")
@@ -144,6 +183,29 @@ def depth(date: str, after_event_id: int = 0, limit: int = Query(5000, ge=1, le=
     return page("depth5", "event_id", date, after_event_id, limit, symbol)
 
 
+@app.get("/v1/depth-summary", dependencies=[Depends(auth)])
+def depth_summary(date: str, after_minute_ts: int = 0, after_segment: str = "", after_symbol: str = "",
+                  limit: int = Query(5000, ge=1, le=MAX_LIMIT), symbol: str | None = None):
+    conn = connect(db_path(date), readonly=True)
+    try:
+        if symbol:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM depth_summary_1m WHERE symbol=? AND (minute_ts>? OR (minute_ts=? AND segment>?)) "
+                "ORDER BY minute_ts,segment LIMIT ?",
+                (symbol.upper(), after_minute_ts, after_minute_ts, after_segment.upper(), limit))]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM depth_summary_1m WHERE minute_ts>? OR "
+                "(minute_ts=? AND (segment>? OR (segment=? AND symbol>?))) "
+                "ORDER BY minute_ts,segment,symbol LIMIT ?",
+                (after_minute_ts, after_minute_ts, after_segment.upper(), after_segment.upper(), after_symbol.upper(), limit))]
+        nxt = ({"minute_ts": rows[-1]["minute_ts"], "segment": rows[-1]["segment"], "symbol": rows[-1]["symbol"]}
+               if rows else {"minute_ts": after_minute_ts, "segment": after_segment, "symbol": after_symbol})
+        return {"source": SOURCE, "date": date, "rows": rows, "next_after": nxt, "count": len(rows)}
+    finally:
+        conn.close()
+
+
 @app.get("/v1/sessions/{day}/file", dependencies=[Depends(auth)])
 def session_file(day: str):
     p, gz = session_paths(day)
@@ -163,8 +225,22 @@ def session_file(day: str):
             conn.close()
         if not db_finalized:
             raise HTTPException(409, "database was reopened after finalization; wait for a new manifest")
-    chosen = gz if gz.exists() else p
-    return FileResponse(chosen, filename=chosen.name)
+    use_gz = gz.exists() and m.get("gzip_file") == gz.name and bool(m.get("gzip_sha256"))
+    return (verified_download(gz, m.get("gzip_sha256"), m.get("gzip_size_bytes")) if use_gz
+            else verified_download(p, m.get("sha256"), m.get("size_bytes")))
+
+
+@app.get("/v1/sessions/{day}/parquet/{kind}", dependencies=[Depends(auth)])
+def parquet_file(day: str, kind: str):
+    if kind not in ("ticks", "depth", "summary_1m", "feed_events", "session_meta"):
+        raise HTTPException(400, "kind must be ticks, depth, summary_1m, feed_events or session_meta")
+    p, _ = session_paths(day)
+    sidecar = p.with_suffix(".manifest.json")
+    if not sidecar.exists(): raise HTTPException(404, "finalized manifest not found")
+    meta = json.loads(sidecar.read_text()).get("parquet", {}).get(kind)
+    if not meta: raise HTTPException(404, "Parquet artifact not available")
+    artifact = RECORDINGS_DIR / Path(meta["file"]).name
+    return verified_download(artifact, meta.get("sha256"), meta.get("size_bytes"))
 
 
 @app.post("/v1/sessions/{day}/snapshot", dependencies=[Depends(auth)])
@@ -206,4 +282,6 @@ def get_snapshot(day: str):
     p = SNAPSHOT_DIR / f"{FILE_PREFIX}{day}.snapshot.db"
     if not p.exists():
         raise HTTPException(404, "create the snapshot first with POST")
+    if p.is_symlink() or not p.is_file():
+        raise HTTPException(409, "snapshot is not a regular managed file")
     return FileResponse(p, filename=p.name)

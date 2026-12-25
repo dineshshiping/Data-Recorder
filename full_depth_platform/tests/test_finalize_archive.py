@@ -19,10 +19,15 @@ def test_finalize_manifest_and_gzip(tmp_path):
     w.close()
     reader = sqlite3.connect(p)
     reader.execute("BEGIN"); reader.execute("SELECT COUNT(*) FROM ticks").fetchone()  # active reader must not corrupt publish
-    m = finalize(p, compress=True)
+    m = finalize(p, compress=True, export_parquet=True)
     reader.close()
     assert m["integrity"] == "ok" and m["tick_count"] == 1
     assert len(m["sha256"]) == len(m["gzip_sha256"]) == 64
+    assert set(m["parquet"]) == {"ticks", "depth", "summary_1m", "feed_events", "session_meta"}
+    assert m["parquet"]["ticks"]["rows"] == 1
+    assert m["parquet"]["summary_1m"]["rows"] == 1
+    for meta in m["parquet"].values():
+        assert (tmp_path / meta["file"]).exists() and len(meta["sha256"]) == 64
     gz = p.with_name(p.name + ".gz")
     assert digest(gz) == m["gzip_sha256"]
     restored = tmp_path / "restored.db"

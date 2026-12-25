@@ -20,6 +20,17 @@ DEPTH_LEVEL_FIELDS = tuple(
 )
 DEPTH_FIELDS = DEPTH_META_FIELDS + DEPTH_LEVEL_FIELDS
 
+SUMMARY_FIELDS = (
+    "minute_ts", "segment", "symbol", "first_event_id", "last_event_id", "packet_count",
+    "depth_packet_count", "invalid_book_count", "observed_seconds", "open", "high", "low", "close",
+    "volume_start", "volume_end", "volume_delta", "interval_vwap", "atp_close",
+    "spread_bps_time_avg", "spread_bps_packet_p90", "spread_bps_max",
+    "bid_value_top5_time_avg", "ask_value_top5_time_avg", "book_imbalance_time_avg", "book_imbalance_close",
+    "bid_avg_order_size_time_avg", "ask_avg_order_size_time_avg", "bid_update_count", "ask_update_count",
+    "bid_cancel_candidate_count", "ask_cancel_candidate_count", "estimated_buy_aggressor_volume", "estimated_sell_aggressor_volume",
+    "bid_refill_candidate_count", "ask_refill_candidate_count", "liquidity_collapse_count", "missing_data_flag",
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ticks(
     id INTEGER PRIMARY KEY,
@@ -68,6 +79,35 @@ CREATE TABLE IF NOT EXISTS depth5(
 CREATE INDEX IF NOT EXISTS idx_depth_ts ON depth5(receive_ts);
 CREATE INDEX IF NOT EXISTS idx_depth_sym_ts ON depth5(symbol, receive_ts);
 
+CREATE TABLE IF NOT EXISTS depth_summary_1m(
+    minute_ts INTEGER NOT NULL,
+    segment TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    first_event_id INTEGER NOT NULL,
+    last_event_id INTEGER NOT NULL,
+    packet_count INTEGER NOT NULL,
+    depth_packet_count INTEGER NOT NULL,
+    invalid_book_count INTEGER NOT NULL,
+    observed_seconds REAL NOT NULL,
+    open REAL, high REAL, low REAL, close REAL,
+    volume_start INTEGER, volume_end INTEGER, volume_delta INTEGER,
+    interval_vwap REAL, atp_close REAL,
+    spread_bps_time_avg REAL, spread_bps_packet_p90 REAL, spread_bps_max REAL,
+    bid_value_top5_time_avg REAL, ask_value_top5_time_avg REAL,
+    book_imbalance_time_avg REAL, book_imbalance_close REAL,
+    bid_avg_order_size_time_avg REAL, ask_avg_order_size_time_avg REAL,
+    bid_update_count INTEGER NOT NULL, ask_update_count INTEGER NOT NULL,
+    bid_cancel_candidate_count INTEGER NOT NULL, ask_cancel_candidate_count INTEGER NOT NULL,
+    estimated_buy_aggressor_volume INTEGER NOT NULL,
+    estimated_sell_aggressor_volume INTEGER NOT NULL,
+    bid_refill_candidate_count INTEGER NOT NULL,
+    ask_refill_candidate_count INTEGER NOT NULL,
+    liquidity_collapse_count INTEGER NOT NULL,
+    missing_data_flag INTEGER NOT NULL,
+    PRIMARY KEY(minute_ts, segment, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_summary_symbol_time ON depth_summary_1m(symbol, minute_ts);
+
 CREATE TABLE IF NOT EXISTS feed_events(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -84,6 +124,7 @@ CREATE TABLE IF NOT EXISTS session_meta(
     ended_ts REAL,
     tick_count INTEGER NOT NULL DEFAULT 0,
     depth_count INTEGER NOT NULL DEFAULT 0,
+    summary_count INTEGER NOT NULL DEFAULT 0,
     cash_symbols INTEGER NOT NULL DEFAULT 0,
     fut_symbols INTEGER NOT NULL DEFAULT 0,
     depth_coverage_pct REAL NOT NULL DEFAULT 0,

@@ -2,6 +2,7 @@
 venv/
 data/
 recordings/
+full_depth_data/
 logs/
 __pycache__/
 *.pyc

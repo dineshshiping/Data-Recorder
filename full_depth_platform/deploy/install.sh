@@ -23,17 +23,34 @@ fi
 if pgrep -af "record_today.py|main.py --mode LIVE|full_depth_platform/.*/recorder.py" | grep -v "install.sh" >/dev/null; then
     echo "A recorder is running. Stop it before installing the replacement."; exit 1
 fi
-if [ "${DRY_RUN:-0}" != 1 ] && { systemctl is-enabled data-recorder.timer >/dev/null 2>&1 || systemctl is-active data-recorder.service >/dev/null 2>&1; }; then
-    if [ "$REPLACE" != "--replace-old" ]; then
-        echo "Old automatic recorder is enabled. Re-run with --replace-old to disable it safely."; exit 1
+LEGACY_UNITS=(data-recorder.timer data-recorder.service data-recorder-eod.timer data-recorder-eod.service orb-paper.timer orb-paper.service momentum-paper.timer momentum-paper.service)
+legacy_found=0
+for u in "${LEGACY_UNITS[@]}"; do
+    if [ -e "$SYSTEMD_DIR/$u" ] || [ -d "$SYSTEMD_DIR/$u.d" ]; then
+        legacy_found=1; break
     fi
-    systemctl disable --now data-recorder.timer 2>/dev/null || true
-    systemctl stop data-recorder.service 2>/dev/null || true
+    if [ "${DRY_RUN:-0}" != 1 ] && { systemctl is-enabled "$u" >/dev/null 2>&1 || systemctl is-active "$u" >/dev/null 2>&1; }; then
+        legacy_found=1; break
+    fi
+done
+if [ "$legacy_found" = 1 ] && [ "$REPLACE" != "--replace-old" ]; then
+    echo "Old recorder/research units are installed. Re-run with --replace-old to remove them safely."; exit 1
+fi
+if [ "$REPLACE" = "--replace-old" ]; then
+    if [ "${DRY_RUN:-0}" != 1 ]; then
+        for u in "${LEGACY_UNITS[@]}"; do systemctl disable --now "$u" 2>/dev/null || true; done
+    fi
+    for u in "${LEGACY_UNITS[@]}"; do rm -f "$SYSTEMD_DIR/$u"; rm -rf "$SYSTEMD_DIR/$u.d"; done
+    [ "${DRY_RUN:-0}" = 1 ] || systemctl daemon-reload
 fi
 if [ "${SKIP_PIP:-0}" != 1 ]; then
     "$PY" -m pip install -q -r "$REPO/full_depth_platform/requirements.txt"
 fi
-install -d -o "$USER_NAME" -g "$(id -gn "$USER_NAME")" "$REC" "$REC/snapshots" "$REPO/logs"
+install -d -o "$USER_NAME" -g "$(id -gn "$USER_NAME")" "$REC" "$REC/snapshots" "$REPO/logs" "$REPO/data"
+if [ ! -f "$REPO/data/nse_holidays.txt" ]; then
+    cp "$REPO/full_depth_platform/nse_holidays.example.txt" "$REPO/data/nse_holidays.txt"
+    chown "$USER_NAME:$(id -gn "$USER_NAME")" "$REPO/data/nse_holidays.txt"
+fi
 TOKEN="$("$PY" -c 'import secrets; print(secrets.token_hex(32))')"
 ENV_FILE="$ENV_DIR/full-depth-${SRC}.env"
 cat >"$ENV_FILE" <<EOF
@@ -42,6 +59,7 @@ FILE_PREFIX=$PREFIX
 RECORDINGS_DIR=$REC
 FULL_DEPTH_RECORDINGS_DIR=$REC
 SNAPSHOT_DIR=$REC/snapshots
+EOD_DB_PATH=$REPO/data/sniper_core.db
 DATA_API_TOKEN=$TOKEN
 API_MAX_ROWS=50000
 COMPRESS_FINAL=0
@@ -116,11 +134,33 @@ Unit=${UNIT}-finalize.service
 [Install]
 WantedBy=timers.target
 EOF
+cat >"$SYSTEMD_DIR/${UNIT}-eod.service" <<EOF
+[Unit]
+Description=NSE EOD price and delivery sync for $SRC data server
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=$USER_NAME
+WorkingDirectory=$REPO
+EnvironmentFile=$ENV_FILE
+ExecStart=$PY -u $REPO/eod_loader.py
+EOF
+cat >"$SYSTEMD_DIR/${UNIT}-eod.timer" <<EOF
+[Unit]
+Description=Sync NSE EOD data Mon-Fri 18:45 IST
+[Timer]
+OnCalendar=Mon..Fri *-*-* 18:45:00 Asia/Kolkata
+Persistent=true
+Unit=${UNIT}-eod.service
+[Install]
+WantedBy=timers.target
+EOF
 if [ "${DRY_RUN:-0}" = 1 ]; then
     echo "DRY_RUN: units and environment file written; systemctl skipped"
 else
     systemctl daemon-reload
-    systemctl enable --now "${UNIT}-api.service" "${UNIT}-recorder.timer" "${UNIT}-finalize.timer"
+    systemctl enable --now "${UNIT}-api.service" "${UNIT}-recorder.timer" "${UNIT}-finalize.timer" "${UNIT}-eod.timer"
 fi
 echo
 printf 'Installed %s. API: http://127.0.0.1:8787\n' "$SRC"

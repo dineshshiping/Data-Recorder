@@ -2,6 +2,7 @@ import datetime as dt
 import importlib
 import json
 import os
+import sqlite3
 
 from fastapi.testclient import TestClient
 
@@ -29,17 +30,25 @@ def test_api_auth_paging_and_snapshot(tmp_path, monkeypatch):
            "best_bid":101,"best_ask":101.05,"oi":1000,"prev_close":100,"day_high":102,"day_low":100,"_depth":d})
     w.close()
     token = "x" * 64
+    eod_db = tmp_path / "eod.db"
+    ec = sqlite3.connect(eod_db)
+    ec.execute("create table eod_bhavcopy(symbol text,trade_date text,open real,high real,low real,close real,tot_vol integer,deliv_qty integer,deliv_pct real,primary key(symbol,trade_date))")
+    ec.execute("insert into eod_bhavcopy values('SBIN','2026-12-24',100,110,99,108,1000,500,50)"); ec.commit(); ec.close()
     monkeypatch.setenv("DATA_SOURCE", "kotak")
     monkeypatch.setenv("RECORDINGS_DIR", str(tmp_path))
     monkeypatch.setenv("SNAPSHOT_DIR", str(tmp_path / "snapshots"))
     monkeypatch.setenv("FILE_PREFIX", "kotak_full_")
     monkeypatch.setenv("DATA_API_TOKEN", token)
+    monkeypatch.setenv("EOD_DB_PATH", str(eod_db))
     import full_depth_platform.common.api as api
     importlib.reload(api)
     c = TestClient(api.app)
     assert c.get("/v1/health").status_code == 401
     h = {"Authorization": f"Bearer {token}"}
     assert c.get("/v1/health", headers=h).json()["tick_count"] == 4
+    assert c.get("/v1/eod/health", headers=h).json()["rows"] == 1
+    er = c.get("/v1/eod?start=2026-12-01&limit=1", headers=h).json()
+    assert er["count"] == 1 and er["rows"][0]["symbol"] == "SBIN"
     assert c.get(f"/v1/sessions/{day}/file", headers=h).status_code == 409  # no atomic manifest yet
     p.with_suffix(".manifest.json").write_text('{"finalized": true, "trade_date": "' + day + '"}')
     assert c.get(f"/v1/sessions/{day}/file", headers=h).status_code == 409  # stale manifest cannot override DB finalized=0

@@ -28,6 +28,7 @@ RECORDINGS_DIR_FD = os.open(RECORDINGS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_
 FILE_PREFIX = os.getenv("FILE_PREFIX", f"{SOURCE}_full_")
 API_TOKEN = os.getenv("DATA_API_TOKEN", "")
 SNAPSHOT_DIR = Path(os.environ.get("SNAPSHOT_DIR", str(RECORDINGS_DIR / "snapshots"))).resolve()
+EOD_DB_PATH = Path(os.environ.get("EOD_DB_PATH", "data/sniper_core.db")).resolve()
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_LIMIT = int(os.getenv("API_MAX_ROWS", "50000"))
 SNAPSHOT_LOCK = threading.Lock()
@@ -204,6 +205,46 @@ def depth_summary(date: str, after_minute_ts: int = 0, after_segment: str = "", 
         return {"source": SOURCE, "date": date, "rows": rows, "next_after": nxt, "count": len(rows)}
     finally:
         conn.close()
+
+
+@app.get("/v1/eod/health", dependencies=[Depends(auth)])
+def eod_health():
+    if not EOD_DB_PATH.exists():
+        return {"source": SOURCE, "status": "empty", "path": str(EOD_DB_PATH)}
+    conn = connect(EOD_DB_PATH, readonly=True)
+    try:
+        count, sessions, first, last = conn.execute(
+            "SELECT COUNT(*),COUNT(DISTINCT trade_date),MIN(trade_date),MAX(trade_date) FROM eod_bhavcopy"
+        ).fetchone()
+        age = ((dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).date() - dt.date.fromisoformat(last)).days
+               if last else None)
+        status = "ok" if age is not None and age <= 5 else "stale"
+        return {"source": SOURCE, "status": status, "rows": count, "sessions": sessions,
+                "first_date": first, "last_date": last, "age_days": age}
+    finally: conn.close()
+
+
+@app.get("/v1/eod", dependencies=[Depends(auth)])
+def eod(after_date: str = "", after_symbol: str = "", start: str | None = None, end: str | None = None,
+        symbol: str | None = None, limit: int = Query(5000, ge=1, le=MAX_LIMIT)):
+    if not EOD_DB_PATH.exists(): raise HTTPException(404, "EOD database not found")
+    conn = connect(EOD_DB_PATH, readonly=True)
+    try:
+        where, args = [], []
+        if start: where.append("trade_date>=?"); args.append(start)
+        if end: where.append("trade_date<=?"); args.append(end)
+        if symbol:
+            where.append("symbol=?"); args.append(symbol.upper())
+            where.append("trade_date>?"); args.append(after_date)
+        else:
+            where.append("(trade_date>? OR (trade_date=? AND symbol>?))")
+            args.extend((after_date, after_date, after_symbol.upper()))
+        sql = "SELECT * FROM eod_bhavcopy" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY trade_date,symbol LIMIT ?"
+        rows = [dict(r) for r in conn.execute(sql, (*args, limit))]
+        nxt = ({"trade_date": rows[-1]["trade_date"], "symbol": rows[-1]["symbol"]} if rows
+               else {"trade_date": after_date, "symbol": after_symbol})
+        return {"source": SOURCE, "rows": rows, "next_after": nxt, "count": len(rows)}
+    finally: conn.close()
 
 
 @app.get("/v1/sessions/{day}/file", dependencies=[Depends(auth)])

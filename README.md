@@ -1,81 +1,124 @@
-# Data-Recorder — Kotak Neo Nifty 200 tick recorder + sniper scanner
+# Data-Recorder
 
-Kotak Neo से Nifty 200 के 200 शेयर (cash), उनके futures और Nifty 50 का हर tick SQLite में रिकॉर्ड करता है, और उसी data पर
-intraday "sniper" scanner चलाता है जो दिन में ज़्यादा से ज़्यादा 5 A+ alerts Telegram पर भेजता है।
+केवल market-data recording repository: **Kotak Neo और Angel One को अलग servers पर चलाकर tick, Level-2 5-depth,
+1-minute summary और NSE EOD price/delivery data store करना तथा read-only API से उपलब्ध कराना।**
 
-> ⚠️ यह **कोई order नहीं डालता**। Alerts सिर्फ़ जानकारी हैं, निवेश सलाह नहीं। Scoring अभी परखी जा रही है;
-> असली पैसा लगाने से पहले कई हफ़्ते replay और paper trading से जाँचें।
+इस repository में trading strategy, sniper scanner, backtest lab या automatic order code नहीं है।
 
-## Folder / files
+## Architecture
 
-| हिस्सा | Files | काम |
-|---|---|---|
-| Recorder | `record_today.py`, `feed.py`, `auth.py`, `scrip_master.py`, `db.py`, `config.py` | Kotak login (TOTP), WebSocket feed, `recordings/ticks_YYYY-MM-DD.db` |
-| EOD | `eod_loader.py` | NSE bhavcopy (delivery) → `data/sniper_core.db` |
-| Sniper engine | `candle_engine.py`, `pressure_engine.py`, `pattern_detector.py`, `sniper_filter.py`, `notifier.py`, `main.py` | candles/ATR/RVOL → CLV/CVD/OI/basis → EXPLOSIVE / ABSORPTION / STEALTH → guards + 0–100 score + 20s hold → Telegram |
-| जाँच tools | `check_db.py`, `live_check.py` | recording पूरी है या नहीं; बाज़ार के समय live health |
-| Review file | `Data-Recorder_core_files.txt` | Gemini audit के लिए 6 core files एक साथ |
-| [`deploy/`](deploy/README.md) | systemd setup | हर दिन 08:58 IST अपने-आप recording, reboot के बाद दोबारा, शाम को EOD + compress |
-| [`fast_replay/`](fast_replay/README.md) | PyPy launcher | REPLAY ~3× तेज़, नतीजे वही |
-| [`cpp_replay/`](cpp_replay/README.md) | C++ REPLAY | पूरा दिन ~5 मिनट में; `compare.sh` से Python के बराबर साबित |
-| [`research/`](research/README.md) | ORB SELL tool + lab | Yahoo data पर SELL नियमों की research, paper alerts (engine से अलग) |
-| [`angel/`](angel/README.md) | Angel One recorder | सिर्फ़ backup रूप |
-
-`.env`, `recordings/`, `data/`, `logs/`, `venv/` git में नहीं जाते।
-
-## पहली बार setup (Ubuntu VPS)
-
+```text
+Kotak server                                  Angel server
+Kotak WebSocket                               Angel SmartWebSocketV2
+  -> tick + EVERY_PACKET 5-depth                -> tick + EVERY_PACKET 5-depth
+  -> live 1-minute summary                      -> live 1-minute summary
+  -> daily Parquet/Zstd-6 archive               -> daily Parquet/Zstd-6 archive
+  -> NSE EOD price/delivery DB                  -> NSE EOD price/delivery DB
+  -> read-only API (localhost:8787)             -> read-only API (localhost:8787)
 ```
+
+Third server अभी नहीं है। भविष्य में WireGuard/HTTPS के बाद दोनों APIs से incremental या full Parquet data लिया जा सकेगा।
+Broker credentials अपने server से बाहर नहीं जाते।
+
+## Repository
+
+```text
+auth.py, config.py, db.py, feed.py, scrip_master.py, record_today.py   Kotak tick-only fallback recorder
+eod_loader.py                                                          NSE EOD + delivery sync
+angel/                                                                 Angel tick-only fallback recorder
+full_depth_platform/                                                   production full-depth recorder/API/archive
+```
+
+मुख्य setup: [`full_depth_platform/README.md`](full_depth_platform/README.md)
+
+## Kotak server
+
+```bash
 git clone https://github.com/dineshshiping/Data-Recorder.git
 cd Data-Recorder
-python3 -m venv venv && source venv/bin/activate
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env && nano .env        # 5 KOTAK_* keys + TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
-python auth.py                           # "Kotak Neo login successful" आना चाहिए
-python notifier.py                       # Telegram पर test message
-python eod_loader.py                     # पिछले ~21 दिन का EOD data
-bash deploy/install.sh                   # हर दिन अपने-आप recording (एक बार)
+cp .env.example .env
+nano .env
+chmod 600 .env
+python auth.py
+sudo bash full_depth_platform/kotak/install.sh --replace-old
+sudo bash full_depth_platform/deploy/status.sh kotak
 ```
-VPS का समय सही होना चाहिए (`timedatectl` में "System clock synchronized: yes")।
 
-## रोज़ (अपने-आप)
+## Angel server
 
-| समय (IST) | क्या |
+```bash
+git clone https://github.com/dineshshiping/Data-Recorder.git
+cd Data-Recorder/angel
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+nano .env
+chmod 600 .env
+python auth.py
+cd ..
+sudo bash full_depth_platform/angel/install.sh --replace-old
+sudo bash full_depth_platform/deploy/status.sh angel
+```
+
+## अपने-आप होने वाले काम
+
+| समय (IST) | काम |
 |---|---|
-| 08:58 | recording शुरू (Telegram 🟢) |
-| 15:35 | recording बंद (Telegram ✅, ticks की गिनती) |
-| 18:45 | EOD data, दिन का सार, 3 दिन से पुरानी recordings `.db.gz` |
+| 08:58 Mon–Fri | Source-specific full-depth recorder start |
+| 15:35 | Graceful stop, queue flush |
+| 15:45 | SQLite integrity, lossless Parquet/Zstd-6, SHA-256 manifest |
+| 18:45 | NSE EOD price + delivery sync |
 
+## Data API
+
+API installer अलग 64-hex token बनाता है। उसे chat/GitHub में न भेजें।
+
+```bash
+sudo grep DATA_API_TOKEN /etc/full-depth-kotak.env       # Angel server पर angel
+TOKEN='secret token'
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/eod/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/sessions
 ```
-bash deploy/status.sh                    सब ठीक है या नहीं
-python live_check.py --once              बाज़ार के समय: कौन से शेयर चुप हैं
-python check_db.py                       शाम को: आज की recording पूरी है या नहीं
+
+API अभी localhost-only है। Public HTTP पर token कभी न भेजें। Future remote consumer के लिए WireGuard recommended है।
+
+## EOD data
+
+`eod_loader.py` official NSE `sec_bhavdata_full` से price, volume, deliverable quantity और delivery percentage लाता है।
+Official weekday holidays `data/nse_holidays.txt` में रखें। Fresh long backfill के लिए: `python eod_loader.py --sessions 500`।
+Database local रहता है:
+
+```text
+data/sniper_core.db
+  eod_bhavcopy
+  scrip_master
 ```
-**एक समय में एक ही recorder:** automatic setup चालू हो तो हाथ से `record_today.py` या `main.py --mode LIVE` न चलाएँ
-(दोनों एक ही DB में लिखते हैं और Kotak से 2 connection खोलते हैं)। Alerts के साथ चलाना हो तो `deploy/README.md` देखें।
 
-## Replay (पुराने दिन पर scanner)
+नाम `sniper_core.db` पुराने installation compatibility के लिए रखा है; इसमें कोई sniper logic नहीं है। GitHub पर runtime DB नहीं जाती।
+API:
 
+```text
+GET /v1/eod/health
+GET /v1/eod?start=YYYY-MM-DD&end=YYYY-MM-DD&after_date=&after_symbol=&limit=5000
 ```
-python main.py --mode REPLAY --db recordings/ticks_2026-12-01.db --speed 2 --watch      सामान्य (धीमा)
-bash fast_replay/replay.sh --db recordings/ticks_2026-12-01.db --speed 6 --watch       PyPy, ~3× तेज़
-bash cpp_replay/replay.sh  --db recordings/ticks_2026-12-01.db --watch                 C++, पूरा दिन ~5 मिनट
-bash cpp_replay/compare.sh --db recordings/ticks_2026-12-01.db --start 11:30 --end 12:30   C++ = Python जाँच
+
+## Storage
+
+Synthetic benchmark: 100,000 बदलते tick+depth events का live SQLite 39.2 MB और पाँच lossless Parquet/Zstd files
+लगभग 8.1 MB (4.84× छोटी) थीं। 60 लाख events का अनुमान 450–550 MB archive/day/server है। पहला live दिन असली size बताएगा।
+Recent DB रखें; verified Parquet archive बनने के बाद पुरानी SQLite हटाने का सुरक्षित command README में है।
+
+## Tests
+
+```bash
+source venv/bin/activate
+pip install -r full_depth_platform/requirements.txt
+pytest -q full_depth_platform/tests
 ```
-`.db.gz` हो तो पहले: `gunzip -k recordings/ticks_2026-12-01.db.gz`।
-Gemini जब engine की 4 files बदले, तो `cpp_replay` WARNING देगा; `compare.sh` से `IDENTICAL` आने तक C++ नतीजों पर भरोसा न करें।
 
-## ज़रूरी settings (`config.py`)
-
-- `MARKET_CLOSE = "15:15"`, `SIGNAL_END = "15:00"` (4 Dec 2026 तक)। **7 Dec 2026 से हाथ से** `"15:30"` और `"15:10"` करें।
-- `BASE_MIN_SCORE 85`, `TIGHT_MIN_SCORE 90` (3 alerts के बाद), `DAILY_MAX_ALERTS 5`, `SHUTDOWN_TIME 15:35`।
-- Trading logic के बदलाव Gemini (architect) की audit से ही होते हैं।
-
-## ORB SELL paper alerts (research, engine से अलग)
-
-```
-pip install yfinance pandas
-python research/orb_sell/orb_sell.py backtest --focus
-python research/orb_sell/orb_sell.py live --focus --telegram      या: bash deploy/install.sh --with-orb-paper
-```
-नियम, नतीजे और सीमाएँ: [`research/README.md`](research/README.md)।
+Real credentials, `.env`, recordings, EOD DB, logs और API tokens git में नहीं जाते।

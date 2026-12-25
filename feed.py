@@ -7,7 +7,6 @@ from neo_api_client.websocket.feed import WsToken
 
 import auth
 import config
-import db
 
 BACKOFF_SEC = (2, 5, 10, 30)
 DEPTH_KEYS = ("best_bid", "best_ask")
@@ -226,44 +225,3 @@ class LiveFeed:
             self._close_ws()
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._loop_thread.join(timeout=5)
-
-
-class ReplayFeed:
-    def __init__(self, db_path, tick_queue, speed=1.0, start_ts=None, end_ts=None, symbols=None):
-        self.db_path = db_path
-        self.tick_queue = tick_queue
-        self.speed = speed
-        self.start_ts = start_ts
-        self.end_ts = end_ts
-        self.symbols = symbols
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="replay-feed", daemon=True)
-
-    def _run(self):
-        prev, t0_wall, t0_data = None, time.monotonic(), None
-        for tick in db.iter_ticks(self.db_path, self.start_ts, self.end_ts, self.symbols):
-            if self._stop.is_set():
-                return
-            if t0_data is None:
-                t0_data = tick["ts"]
-            gap = (tick["ts"] - prev) if prev is not None else 0.0
-            outage = (not self.symbols) and (gap > config.ZOMBIE_TIMEOUT_SEC)
-            if outage:
-                self.tick_queue.put({"type": "DISCONNECT", "ts": prev})
-            if self.speed > 0:
-                delay = t0_wall + (tick["ts"] - t0_data) / self.speed - time.monotonic()
-                if delay > 0 and self._stop.wait(delay):
-                    return
-            if outage:
-                self.tick_queue.put({"type": "RECONNECT", "ts": tick["ts"], "gap_sec": round(gap, 3)})
-            self.tick_queue.put(tick)
-            prev = tick["ts"]
-        print(f"[REPLAY] Finished {self.db_path}")
-
-    def start(self):
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=5)

@@ -40,6 +40,7 @@ def main():
     try:
         feed.start()
         signal.signal(signal.SIGINT, lambda *_: stop.update(flag=True))
+        signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
         while not stop["flag"] and _now().strftime("%H:%M") < config.SHUTDOWN_TIME:
             try:
                 ev = tick_queue.get(timeout=1.0)

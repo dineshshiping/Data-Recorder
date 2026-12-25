@@ -1,16 +1,11 @@
+"""Kotak Neo recorder configuration. Trading/scanner settings do not belong in this repository."""
 import datetime as _dt
+import os as _os
 
-MODE = "LIVE"  # LIVE | REPLAY
-REPLAY_DB_PATH = "recordings/ticks_sample.db"
-REPLAY_SPEED = 1.0
+_BASE = _os.path.dirname(_os.path.abspath(__file__))
 
 MARKET_OPEN = "09:15"
-MARKET_CLOSE = "15:15"  # Gemini: 15:15 until 2026-12-04; set manually to "15:30" from 2026-12-07
-SIGNAL_START = "09:25"
-SIGNAL_END = "15:00"    # Gemini: 15:00 until 2026-12-04; set manually to "15:10" from 2026-12-07
-BASE_MIN_SCORE = 85.0
-TIGHT_MIN_SCORE = 90.0
-DAILY_MAX_ALERTS = 5
+MARKET_CLOSE = "15:30"
 SHUTDOWN_TIME = "15:35"
 
 BATCH_SIZE = 60
@@ -20,8 +15,8 @@ DB_FLUSH_TICKS = 500
 DB_FLUSH_SEC = 5.0
 DEBUG_RAW_TICKS = 3
 
-DATA_DIR = "data"
-CORE_DB_PATH = "data/sniper_core.db"
-RECORDINGS_DIR = "recordings"
+DATA_DIR = _os.path.join(_BASE, "data")
+CORE_DB_PATH = _os.path.join(DATA_DIR, "sniper_core.db")  # EOD + scrip cache (name kept for compatibility)
+RECORDINGS_DIR = _os.path.join(_BASE, "recordings")
 
-IST = _dt.timezone(_dt.timedelta(hours=5, minutes=30))  # fixed offset: no tzdata needed on Windows
+IST = _dt.timezone(_dt.timedelta(hours=5, minutes=30))

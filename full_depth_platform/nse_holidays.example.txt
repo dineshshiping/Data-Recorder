@@ -1,0 +1,5 @@
+# Official NSE trading holidays, YYYY-MM-DD, one per line.
+# Copy/update from https://www.nseindia.com/resources/exchange-communication-holidays
+# Weekends need not be listed.
+# Example only:
+# 2026-12-25

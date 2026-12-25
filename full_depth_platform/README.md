@@ -88,6 +88,7 @@ full-depth-kotak-api.service / full-depth-angel-api.service       localhost API,
 full-depth-*-recorder.timer                                       Mon-Fri 08:58 IST + boot के 2 मिनट बाद
 full-depth-*-recorder.service                                     recorder
 full-depth-*-finalize.timer                                       Mon-Fri 15:45 IST
+full-depth-*-eod.timer                                            Mon-Fri 18:45 IST, NSE EOD price/delivery sync
 ```
 
 हाथ से:
@@ -99,6 +100,10 @@ sudo journalctl -u full-depth-kotak-recorder -f
 ```
 
 एक broker पर पुराना `record_today.py` और नया full-depth recorder एक साथ कभी न चलाएँ: दो WebSockets और duplicate data होंगे।
+
+हर server पर `eod_loader.py` official NSE price/volume/delivery data को `data/sniper_core.db` में रखता है। Runtime DB GitHub में नहीं जाती;
+18:45 timer missing recent sessions भरता है और API `/v1/eod` से rows उपलब्ध रहती हैं। Official weekday holidays को
+`data/nse_holidays.txt` में `YYYY-MM-DD` लिखें; ordinary weekday पर file missing रहे तो retries के बाद service fail होकर status में दिखेगी।
 
 ## API (अभी localhost-only)
 
@@ -125,6 +130,8 @@ GET  /v1/sessions/YYYY-MM-DD/manifest
 GET  /v1/ticks?date=YYYY-MM-DD&after_id=0&limit=10000&symbol=SBIN
 GET  /v1/depth?date=YYYY-MM-DD&after_event_id=0&limit=5000&symbol=SBIN
 GET  /v1/depth-summary?date=YYYY-MM-DD&after_minute_ts=0&after_segment=&after_symbol=
+GET  /v1/eod/health
+GET  /v1/eod?start=YYYY-MM-DD&end=YYYY-MM-DD&after_date=&after_symbol=&limit=5000
 GET  /v1/sessions/YYYY-MM-DD/file                 optional finalized DB/.db.gz
 GET  /v1/sessions/YYYY-MM-DD/parquet/ticks
 GET  /v1/sessions/YYYY-MM-DD/parquet/depth

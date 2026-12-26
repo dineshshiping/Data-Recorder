@@ -18,7 +18,6 @@ import io
 import math
 import os
 import sqlite3
-import statistics
 import time
 from pathlib import Path
 
@@ -119,15 +118,22 @@ def connect() -> sqlite3.Connection:
 def fetch(day: dt.date, minimum_rows: int | None = None) -> list[tuple]:
     """Download one session and return its EQ rows, or [] when NSE has no file for the day (HTTP 404).
 
-    The whole file is rejected with ValueError if a required column is missing, any EQ row has a missing
-    or non-positive price, a negative volume, missing or out-of-range delivery data, or a duplicate
-    symbol, if there are fewer than max(MIN_EQ_ROWS, minimum_rows) EQ rows, or if DATE1 is not `day`.
+    The whole file is rejected with ValueError if it is not valid UTF-8, a required column is missing,
+    any EQ row has a missing or non-positive price, OHLC that do not fit together (high below open,
+    close or low; low above open or close), a negative volume, missing or out-of-range delivery data,
+    delivery above traded volume, or a duplicate symbol, if there are fewer than
+    max(MIN_EQ_ROWS, minimum_rows) EQ rows, or if DATE1 is not `day`.
     """
     response = requests.get(BHAV.format(day), headers=UA, timeout=20)
     if response.status_code == 404:
         return []
     response.raise_for_status()
-    raw = read_csv(response.content.decode("utf-8-sig", "replace"))
+    try:
+        # Strict: a corrupted byte would otherwise turn into a wrong symbol and be stored.
+        text = response.content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"NSE bhavcopy for {day} is not valid UTF-8: {exc}") from exc
+    raw = read_csv(text)
     if not raw or not REQUIRED_COLUMNS.issubset(raw[0]):
         raise ValueError(f"unexpected NSE bhavcopy columns for {day}")
 
@@ -154,6 +160,9 @@ def fetch(day: dt.date, minimum_rows: int | None = None) -> list[tuple]:
             raise ValueError(f"non-finite price/volume EOD row for {symbol} on {day}")
         if any(value <= 0 for value in prices_and_volume[:4]) or prices_and_volume[4] < 0:
             raise ValueError(f"invalid price/volume EOD row for {symbol} on {day}")
+        open_, high, low, close, _volume = prices_and_volume
+        if high < max(open_, close, low) or low > min(open_, close):
+            raise ValueError(f"inconsistent OHLC EOD row for {symbol} on {day}")
         if (
             delivery_qty is None
             or delivery_qty < 0
@@ -162,6 +171,8 @@ def fetch(day: dt.date, minimum_rows: int | None = None) -> list[tuple]:
             or not 0 <= delivery_pct <= 100
         ):
             raise ValueError(f"invalid delivery EOD row for {symbol} on {day}")
+        if delivery_qty > prices_and_volume[4]:
+            raise ValueError(f"delivery above traded volume in EOD row for {symbol} on {day}")
         if symbol in symbols:
             raise ValueError(f"duplicate EQ symbol {symbol} on {day}")
         symbols.add(symbol)
@@ -235,10 +246,16 @@ def sync(sessions_needed: int = 21) -> int:
                     seen.add(iso)
                 else:
                     try:
-                        # Fewer than 98% of the rows of the next later stored session means a truncated file.
+                        # Fewer than 98% of the rows of the nearest stored session means a truncated file.
+                        # Use the next later session; for the newest day (today) there is none, so use the
+                        # previous one, or a truncated file of today would pass with just MIN_EQ_ROWS.
                         next_count_row = conn.execute(
                             "SELECT row_count FROM eod_sessions WHERE complete=1 AND trade_date>? "
                             "ORDER BY trade_date LIMIT 1",
+                            (iso,),
+                        ).fetchone() or conn.execute(
+                            "SELECT row_count FROM eod_sessions WHERE complete=1 AND trade_date<? "
+                            "ORDER BY trade_date DESC LIMIT 1",
                             (iso,),
                         ).fetchone()
                         adjacent_minimum = int(next_count_row[0] * 0.98) if next_count_row else MIN_EQ_ROWS

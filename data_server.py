@@ -35,7 +35,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from fastapi import Depends, FastAPI, HTTPException, Query, Security
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.background import BackgroundTask
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
@@ -284,6 +284,35 @@ def optional_qty(value) -> int | None:
     return qty if 0 <= qty <= MAX_SQLITE_INT else None
 
 
+def finite_float(value) -> float | None:
+    """Return `value` as a finite float, or None when it is malformed, NaN or infinite."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def sqlite_int(value) -> int | None:
+    """Return `value` as an integer SQLite can store (fractions truncate), or None when it cannot.
+
+    NaN, infinity, malformed strings and values outside the signed 64-bit range give None, so a
+    single corrupt packet can never make an insert fail and block every later flush.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    else:
+        parsed = finite_float(value)
+        if parsed is None or abs(parsed) > MAX_SQLITE_INT:
+            return None
+        number = int(parsed)
+    return number if -MAX_SQLITE_INT <= number <= MAX_SQLITE_INT else None
+
+
 def band_paise(value) -> int | None:
     """Return a circuit price in integer paise, or None when the packet did not carry one.
 
@@ -315,38 +344,69 @@ def _value(item: Any, *names: str, default=0):
     return default
 
 
+def _level_value(raw, integer: bool):
+    """Absent (None or "") means an empty level and gives 0; a malformed value gives None."""
+    if raw is None or raw == "":
+        return 0 if integer else 0.0
+    return sqlite_int(raw) if integer else finite_float(raw)
+
+
 def normalize_levels(items: Iterable[Any] | None, price_divisor: float = 1.0) -> list[dict]:
     """Return exactly five levels, padded with zero levels.
 
-    Prices are divided by `price_divisor` (100 for feeds that send paise).
+    Prices are divided by `price_divisor` (100 for feeds that send paise). A malformed, NaN,
+    infinite or out-of-range value is stored as None (NULL) and makes the book invalid, instead
+    of dropping the whole packet.
     """
     out = []
     for item in list(items or [])[:5]:
-        price = float(_value(item, "price", default=0) or 0) / price_divisor
-        qty = int(_value(item, "quantity", "qty", default=0) or 0)
-        orders = int(_value(item, "orders", "no of orders", "num_of_orders", default=0) or 0)
-        out.append({"price": price, "qty": qty, "orders": orders})
+        price = _level_value(_value(item, "price", default=0), integer=False)
+        qty = _level_value(_value(item, "quantity", "qty", default=0), integer=True)
+        orders = _level_value(_value(item, "orders", "no of orders", "num_of_orders", default=0), integer=True)
+        out.append({"price": None if price is None else price / price_divisor, "qty": qty, "orders": orders})
     while len(out) < 5:
         out.append(dict(ZERO_LEVEL))
     return out
 
 
+def _side_valid(levels: list[dict]) -> bool:
+    """One side is valid when level 1 has a price, prices are a gap-free prefix, and empty levels are empty."""
+    seen_empty = False
+    for x in levels:
+        values = (x["price"], x["qty"], x["orders"])
+        if any(v is None or isinstance(v, bool) or not math.isfinite(v) for v in values):
+            return False
+        if x["price"] < 0 or x["qty"] < 0 or x["orders"] < 0:
+            return False
+        if x["price"] == 0:
+            if x["qty"] or x["orders"]:
+                return False  # quantity or orders at no price: malformed level
+            seen_empty = True
+        elif seen_empty:
+            return False  # a priced level after an empty one: the book has a gap
+    return bool(levels) and levels[0]["price"] > 0
+
+
 def validate_book(bids: list[dict], asks: list[dict]) -> bool:
-    """True when no value is negative, both sides have prices, each side is ordered and bid < ask."""
-    all_levels = bids + asks
-    if any(x["price"] < 0 or x["qty"] < 0 or x["orders"] < 0 for x in all_levels):
+    """True when every value is present and non-negative, both sides start at level 1 without gaps,
+    each side is ordered and bid < ask."""
+    if not _side_valid(bids) or not _side_valid(asks):
         return False
     bp = [x["price"] for x in bids if x["price"] > 0]
     ap = [x["price"] for x in asks if x["price"] > 0]
-    if not bp or not ap:
-        return False
     if any(bp[i] < bp[i + 1] for i in range(len(bp) - 1)):
         return False
     if any(ap[i] > ap[i + 1] for i in range(len(ap) - 1)):
         return False
-    if bp and ap and bp[0] >= ap[0]:
-        return False
-    return True
+    return bp[0] < ap[0]
+
+
+def _optional_total(raw) -> tuple[int | None, bool]:
+    """Return (stored value, valid) for a total buy/sell quantity; absent is valid, malformed is not."""
+    if raw is None or raw == "":
+        return None, True
+    value = sqlite_int(raw)
+    return value, value is not None and value >= 0
 
 
 def make_depth(
@@ -365,28 +425,28 @@ def make_depth(
 ) -> dict:
     """Build the depth dict stored with a tick.
 
-    An invalid book (crossed, one-sided, negative values or totals) is still stored, with `book_valid=0`.
+    An invalid book (crossed, one-sided, gapped, negative or malformed values or totals) is still
+    stored, with `book_valid=0`. Malformed metadata (exchange time, sequence) is stored as NULL.
     """
     raw_bids, raw_asks = list(bids or []), list(asks or [])
     b = normalize_levels(raw_bids, price_divisor)
     a = normalize_levels(raw_asks, price_divisor)
     levels = max(min(len(raw_bids), 5), min(len(raw_asks), 5))
-    tbq = int(total_buy_qty) if total_buy_qty is not None else None
-    tsq = int(total_sell_qty) if total_sell_qty is not None else None
-    totals_valid = (tbq is None or tbq >= 0) and (tsq is None or tsq >= 0)
+    tbq, tbq_valid = _optional_total(total_buy_qty)
+    tsq, tsq_valid = _optional_total(total_sell_qty)
     return {
         "receive_ts": float(receive_ts),
-        "exchange_ts": float(exchange_ts) if exchange_ts else None,
+        "exchange_ts": finite_float(exchange_ts) if exchange_ts else None,
         "segment": segment,
         "symbol": symbol,
         "token": str(token) if token is not None else None,
-        "sequence_number": int(sequence_number) if sequence_number is not None else None,
+        "sequence_number": sqlite_int(sequence_number),
         "levels_received": int(levels),
-        "nonzero_bid_levels": sum(x["price"] > 0 for x in b),
-        "nonzero_ask_levels": sum(x["price"] > 0 for x in a),
+        "nonzero_bid_levels": sum((x["price"] or 0) > 0 for x in b),
+        "nonzero_ask_levels": sum((x["price"] or 0) > 0 for x in a),
         "total_buy_qty": tbq,
         "total_sell_qty": tsq,
-        "book_valid": int(totals_valid and validate_book(b, a)),
+        "book_valid": int(tbq_valid and tsq_valid and validate_book(b, a)),
         "bids": b,
         "asks": a,
     }
@@ -804,6 +864,10 @@ def merge_summary(old: tuple, new: tuple) -> tuple:
         vals = [x for x in xs if x is not None]
         return max(vals) if vals else None
 
+    def min_opt(*xs):
+        vals = [x for x in xs if x is not None]
+        return min(vals) if vals else None
+
     a, b = dict(zip(SUMMARY_FIELDS, old)), dict(zip(SUMMARY_FIELDS, new))
     obs = a["observed_seconds"] + b["observed_seconds"]
     weighted = (
@@ -842,7 +906,7 @@ def merge_summary(old: tuple, new: tuple) -> tuple:
         last_event_id=max(a["last_event_id"], b["last_event_id"]),
         observed_seconds=obs,
         high=max_opt(a["high"], b["high"]),
-        low=min(x for x in (a["low"], b["low"]) if x is not None),
+        low=min_opt(a["low"], b["low"]),
         close=b["close"],
         volume_end=b["volume_end"],
         atp_close=b["atp_close"],
@@ -937,6 +1001,73 @@ def is_listed_holiday(data_dir: str | Path, day: dt.date) -> bool:
     return day.isoformat() in listed
 
 
+# --- Broker Login Guard ---
+
+# Exit status of a recorder that stopped because the broker refused its credentials.
+# install.sh sets RestartPreventExitStatus to this value, so systemd does not retry.
+AUTH_REJECTED_EXIT = 78  # EX_CONFIG
+MAX_REJECTED_LOGINS_PER_DAY = int(os.getenv("MAX_REJECTED_LOGINS_PER_DAY", "2"))
+
+
+class AuthRejected(RuntimeError):
+    """The broker answered and refused the login; another try could lock the account."""
+
+
+class LoginGuard:
+    """Count broker-rejected logins per IST day in a small state file, across process restarts.
+
+    Only logins the broker answered and refused count; network errors and timeouts do not.
+    The count resets on a successful login, on a new day, and when `.env` changes (the
+    operator fixed the credentials).
+    """
+
+    def __init__(self, state_path: str | Path, env_path: str | Path, limit: int = MAX_REJECTED_LOGINS_PER_DAY):
+        self.path = Path(state_path)
+        self.env_path = Path(env_path)
+        self.limit = limit
+
+    def _key(self) -> dict:
+        try:
+            env_mtime = self.env_path.stat().st_mtime_ns
+        except OSError:
+            env_mtime = None
+        return {"date": dt.datetime.now(IST).date().isoformat(), "env_mtime_ns": env_mtime}
+
+    def _load(self) -> int:
+        try:
+            state = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(state, dict) or any(state.get(k) != v for k, v in self._key().items()):
+            return 0
+        rejections = state.get("rejections")
+        return rejections if isinstance(rejections, int) and rejections > 0 else 0
+
+    def _save(self, rejections: int) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps({**self._key(), "rejections": rejections}))
+        os.replace(tmp, self.path)
+
+    def check(self) -> None:
+        """Raise AuthRejected when today's limit of refused logins is used up."""
+        count = self._load()
+        if count >= self.limit:
+            raise AuthRejected(
+                f"broker refused {count} login(s) today; not trying again to avoid an account lock. "
+                f"Fix the credentials in {self.env_path} (saving the file re-enables login), then start the recorder"
+            )
+
+    def rejected(self) -> int:
+        count = self._load() + 1
+        self._save(count)
+        return count
+
+    def succeeded(self) -> None:
+        if self._load():
+            self._save(0)
+
+
 def summary_closed_before(conn: sqlite3.Connection) -> int:
     """Return the committed publication watermark (0 if absent); minutes below it are immutable."""
     try:
@@ -1016,6 +1147,7 @@ class FullDepthWriter:
                 band_paise(r["lower_circuit"]),
             )
         self.bands_written = 0
+        self.unstorable_ticks = 0
         if upgraded:
             # Marks where this DB starts storing LTQ and bands; the first band row
             # after it means "first seen here", not the true session start.
@@ -1108,9 +1240,17 @@ class FullDepthWriter:
             start = int(float(self.conn.execute("SELECT MIN(ts) FROM ticks").fetchone()[0]) // 60) * 60
         self.conn.execute("DELETE FROM depth_summary_1m WHERE minute_ts>=?", (start,))
         # Replay by event ID, not timestamp: a packet received after a backward
-        # clock step has ts < start but belongs to an open (clamped) minute.
-        first_open_id = self.conn.execute("SELECT MIN(id) FROM ticks WHERE ts>=?", (start,)).fetchone()[0]
-        first_open_id = int(first_open_id) if first_open_id is not None else self.next_id
+        # clock step has ts < start but belongs to an open (clamped) minute. Every
+        # event after the last one in a published row is unpublished, even when no
+        # packet with ts >= start arrived before the crash.
+        published_last = self.conn.execute(
+            "SELECT MAX(last_event_id) FROM depth_summary_1m WHERE minute_ts<?", (start,)
+        ).fetchone()[0]
+        if published_last is not None:
+            first_open_id = int(published_last) + 1
+        else:
+            first_open_id = self.conn.execute("SELECT MIN(id) FROM ticks WHERE ts>=?", (start,)).fetchone()[0]
+            first_open_id = int(first_open_id) if first_open_id is not None else self.next_id
         depth_cols = ",".join(
             f"d.{side}_{kind}_{i}"
             for side in ("bid", "ask")
@@ -1226,6 +1366,9 @@ class FullDepthWriter:
                 typ or "UNKNOWN", event.get("ts", time.time()), event.get("gap_sec"), event.get("message")
             )
             return None
+        event = self._storable_tick(event)
+        if event is None:
+            return None
         eid = self.next_id
         self.next_id += 1
         row = (
@@ -1233,15 +1376,15 @@ class FullDepthWriter:
             float(event["ts"]),
             event["segment"],
             event["symbol"],
-            float(event["ltp"]),
-            int(event.get("cum_vol") or 0),
-            float(event.get("atp") or 0),
-            float(event.get("best_bid") or 0),
-            float(event.get("best_ask") or 0),
-            int(event.get("oi") or 0),
-            float(event.get("prev_close") or 0),
-            float(event.get("day_high") or 0),
-            float(event.get("day_low") or 0),
+            event["ltp"],
+            event["cum_vol"],
+            event["atp"],
+            event["best_bid"],
+            event["best_ask"],
+            event["oi"],
+            event["prev_close"],
+            event["day_high"],
+            event["day_low"],
             optional_qty(event.get("last_traded_qty")),
         )
         self.tick_buf.append(row)
@@ -1252,6 +1395,43 @@ class FullDepthWriter:
         if len(self.tick_buf) >= self.flush_size or time.monotonic() - self.last_flush >= self.flush_sec:
             self.flush()
         return eid
+
+    def _storable_tick(self, event: dict) -> dict | None:
+        """Return a copy of a TICK with values SQLite can always store, or None to skip it.
+
+        A NaN would become NULL in a NOT NULL column, and an integer above 2**63-1 cannot be bound;
+        either would fail every later flush and stop the recorder. A tick without a finite LTP or a
+        storable cumulative volume is skipped; other fields that cannot be stored become 0, the
+        recorders' value for "not sent". Both cases are reported as FEED_WARNING rows.
+        """
+        ltp = finite_float(event.get("ltp"))
+        cum_vol = sqlite_int(event.get("cum_vol") or 0)
+        if ltp is None or cum_vol is None or cum_vol < 0:
+            self._unstorable(event, "tick skipped: ltp or cum_vol is not storable")
+            return None
+        clean = dict(event, ltp=ltp, cum_vol=cum_vol)
+        replaced = []
+        for name in ("atp", "best_bid", "best_ask", "prev_close", "day_high", "day_low", "oi"):
+            raw = event.get(name) or 0
+            value = sqlite_int(raw) if name == "oi" else finite_float(raw)
+            if value is None:
+                replaced.append(name)
+                value = 0 if name == "oi" else 0.0
+            clean[name] = value
+        if replaced:
+            self._unstorable(event, f"stored 0 for unstorable {','.join(replaced)}")
+        return clean
+
+    def _unstorable(self, event: dict, what: str) -> None:
+        """Count a malformed tick; the first 20 and then every 1000th become FEED_WARNING rows."""
+        self.unstorable_ticks += 1
+        n = self.unstorable_ticks
+        if n <= 20 or n % 1000 == 0:
+            self.add_feed_event(
+                "FEED_WARNING",
+                event.get("ts") or time.time(),
+                message=f"malformed tick #{n} {event.get('segment')}:{event.get('symbol')}: {what}"[:500],
+            )
 
     def _band_add(self, eid: int, event: dict) -> None:
         """Store a circuit band only for the first valid value and on a real change.
@@ -1584,6 +1764,11 @@ def finalize(path: Path, compress: bool = False, export_parquet: bool = False) -
             dst = sqlite3.connect(tmp_db)
             try:
                 src.backup(dst)  # includes committed WAL pages and creates a standalone DB
+                # The backup copies the source header, which marks the file as WAL. A published
+                # file must open read-only anywhere, also where no -shm file can be created.
+                mode = dst.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                if str(mode).lower() != "delete":
+                    raise RuntimeError(f"standalone backup kept journal_mode={mode}")
                 status = dst.execute("PRAGMA integrity_check").fetchone()[0]
                 bt = dst.execute("SELECT COUNT(*) FROM ticks").fetchone()[0]
                 bd = dst.execute("SELECT COUNT(*) FROM depth5").fetchone()[0]
@@ -1596,6 +1781,11 @@ def finalize(path: Path, compress: bool = False, export_parquet: bool = False) -
                 dst.commit()
             finally:
                 dst.close()
+            # Empty the source WAL before the rename: if the process dies between the rename and
+            # the -wal unlink below, SQLite must not find old frames next to the new file.
+            # Best effort: an open API reader can keep the WAL busy; wait for it only briefly.
+            src.execute("PRAGMA busy_timeout=1000")
+            src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             src.close()
         fsync_file(tmp_db)
@@ -1669,6 +1859,8 @@ FILE_PREFIX = os.getenv("FILE_PREFIX", f"{SOURCE}_full_")
 API_TOKEN = os.getenv("DATA_API_TOKEN", "")
 SNAPSHOT_DIR = Path(os.environ.get("SNAPSHOT_DIR", str(RECORDINGS_DIR / "snapshots"))).resolve()
 EOD_DB_PATH = Path(os.environ.get("EOD_DB_PATH", "data/eod.db")).resolve()
+# nse_holidays.txt lives in the data directory, next to eod.db, like the recorders expect it.
+HOLIDAYS_DIR = Path(os.environ.get("NSE_HOLIDAYS_DIR", str(EOD_DB_PATH.parent))).resolve()
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_LIMIT = int(os.getenv("API_MAX_ROWS", "50000"))
 STALE_TICK_SEC = float(os.getenv("API_STALE_TICK_SEC", "120"))
@@ -1686,12 +1878,20 @@ def verified_download(path: Path, expected_sha: str | None, expected_size: int |
     are never rewritten in place; if an operator did so mid-stream, the consumer's
     own SHA-256 check (required by API.md) detects it.
     """
-    if Path(path.name).name != path.name:
-        raise HTTPException(409, "artifact name is unsafe")
     if not expected_sha:
         raise HTTPException(409, "artifact checksum is missing from manifest")
+    return _stream_regular_file(path.name, RECORDINGS_DIR_FD, expected_sha, expected_size)
+
+
+def _stream_regular_file(name: str, dir_fd: int, expected_sha: str | None, expected_size: int | None = None):
+    """Stream one regular file opened relative to `dir_fd` with O_NOFOLLOW, under the download limits.
+
+    With `expected_sha`, the file is hashed on the open descriptor before the first byte is sent.
+    """
+    if Path(name).name != name:
+        raise HTTPException(409, "artifact name is unsafe")
     try:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=RECORDINGS_DIR_FD)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError:
         raise HTTPException(409, "artifact is missing, unsafe, or a symlink")
     src = os.fdopen(fd, "rb")
@@ -1718,17 +1918,18 @@ def verified_download(path: Path, expected_sha: str | None, expected_size: int |
             DOWNLOAD_SLOTS.release()
 
     try:
-        checksum = hashlib.sha256()
-        remaining = info.st_size
-        while remaining:
-            block = src.read(min(8 * 1024 * 1024, remaining))
-            if not block:
-                break
-            checksum.update(block)
-            remaining -= len(block)
-        if remaining or not hmac.compare_digest(checksum.hexdigest(), expected_sha):
-            raise HTTPException(409, "artifact checksum does not match manifest")
-        src.seek(0)
+        if expected_sha:
+            checksum = hashlib.sha256()
+            remaining = info.st_size
+            while remaining:
+                block = src.read(min(8 * 1024 * 1024, remaining))
+                if not block:
+                    break
+                checksum.update(block)
+                remaining -= len(block)
+            if remaining or not hmac.compare_digest(checksum.hexdigest(), expected_sha):
+                raise HTTPException(409, "artifact checksum does not match manifest")
+            src.seek(0)
     except BaseException:
         release()
         raise
@@ -1747,7 +1948,7 @@ def verified_download(path: Path, expected_sha: str | None, expected_size: int |
 
     headers = {
         "Content-Length": str(info.st_size),
-        "Content-Disposition": f'attachment; filename="{path.name}"',
+        "Content-Disposition": f'attachment; filename="{name}"',
     }
     response = StreamingResponse(
         body(), media_type="application/octet-stream", headers=headers, background=BackgroundTask(release)
@@ -1922,7 +2123,12 @@ def health():
     open_hm = os.getenv("FULL_DEPTH_MARKET_OPEN", "09:15")
     # Ingestion stops at market close, so staleness is judged only until then.
     close_hm = os.getenv("FULL_DEPTH_MARKET_CLOSE", "15:30")
-    in_market = local_now.weekday() < 5 and open_hm <= local_now.strftime("%H:%M") < close_hm
+    in_market = (
+        local_now.weekday() < 5
+        and open_hm <= local_now.strftime("%H:%M") < close_hm
+        # The recorders do not run on a listed holiday, so silence then is not staleness.
+        and not is_listed_holiday(HOLIDAYS_DIR, local_now.date())
+    )
     status = "stale" if in_market and age > STALE_TICK_SEC else ("ok" if in_market else "closed")
     m.update({"status": status, "last_tick_age_sec": round(age, 1), "api_time": current_ts})
     return m
@@ -1933,7 +2139,17 @@ def sessions():
     """List discovered trade dates newest first; finalized sessions include checksums and Parquet metadata."""
     found = {}
     for p in RECORDINGS_DIR.glob(f"{FILE_PREFIX}????-??-??.db"):
-        found[p.stem[-10:]] = session_manifest(p)
+        try:
+            found[p.stem[-10:]] = session_manifest(p)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            # One unreadable file must not hide every other session.
+            found[p.stem[-10:]] = {
+                "source": SOURCE,
+                "trade_date": p.stem[-10:],
+                "file": p.name,
+                "finalized": False,
+                "error": f"unreadable session file: {type(exc).__name__}",
+            }
     for mp in RECORDINGS_DIR.glob(f"{FILE_PREFIX}????-??-??.manifest.json"):
         try:
             m = api_manifest(json.loads(mp.read_text()))
@@ -2128,9 +2344,19 @@ def eod_health():
         return {"source": SOURCE, "status": "empty", "path": str(EOD_DB_PATH)}
     conn = connect(EOD_DB_PATH, readonly=True)
     try:
-        count, sessions, first, last = conn.execute(
-            "SELECT COUNT(*),COUNT(DISTINCT trade_date),MIN(trade_date),MAX(trade_date) FROM eod_bhavcopy"
-        ).fetchone()
+        try:
+            count, sessions, first, last = conn.execute(
+                "SELECT COUNT(*),COUNT(DISTINCT trade_date),MIN(trade_date),MAX(trade_date) FROM eod_bhavcopy"
+            ).fetchone()
+        except sqlite3.Error as exc:
+            # A file without the table (created but never loaded) or an unreadable file: report, not 500.
+            missing = "no such table" in str(exc).lower()
+            return {
+                "source": SOURCE,
+                "status": "empty" if missing else "incomplete",
+                "path": str(EOD_DB_PATH),
+                "error": None if missing else f"unreadable EOD database: {type(exc).__name__}",
+            }
         has_meta = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eod_sessions'").fetchone()
             is not None
@@ -2344,6 +2570,8 @@ def create_snapshot(day: str):
             finally:
                 target.close()
                 source.close()
+            # The file must be on disk before its name points at it, or a power cut can publish an empty file.
+            fsync_file(tmp)
             os.replace(tmp, dst)
             fsync_directory(dst.parent)
             h = hashlib.sha256()
@@ -2374,11 +2602,22 @@ def get_snapshot(day: str):
     if not DATE_RE.fullmatch(day):
         raise HTTPException(400, "date must be YYYY-MM-DD")
     p = SNAPSHOT_DIR / f"{FILE_PREFIX}{day}.snapshot.db"
-    if not p.exists():
+    if not p.exists() and not p.is_symlink():
         raise HTTPException(404, "create the snapshot first with POST")
-    if p.is_symlink() or not p.is_file():
-        raise HTTPException(409, "snapshot is not a regular managed file")
-    return FileResponse(p, filename=p.name, media_type="application/octet-stream")
+    # Same rules as other artifacts: O_NOFOLLOW relative to the directory, regular file only,
+    # size limit and download slots. The consumer checks the SHA-256 from the POST response.
+    try:
+        dir_fd = os.open(SNAPSHOT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise HTTPException(409, "snapshot directory is missing or unsafe")
+    try:
+        return _stream_regular_file(p.name, dir_fd, None)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise HTTPException(409, "snapshot is not a regular managed file") from exc
+        raise
+    finally:
+        os.close(dir_fd)
 
 
 # --- Archive And CLI ---
@@ -2475,8 +2714,10 @@ def archive_old(recordings: Path, keep_days: int = 5):
     Only the .db and its -wal/-shm files are removed; the manifest and Parquet files stay.
     """
     recordings = recordings.resolve()
-    cutoff = dt.date.today() - dt.timedelta(days=keep_days)
-    prune_snapshots(recordings / "snapshots", cutoff)
+    # Session files are named by IST trade date; the server clock may run in UTC.
+    cutoff = dt.datetime.now(IST).date() - dt.timedelta(days=keep_days)
+    snapshots = Path(os.environ["SNAPSHOT_DIR"]) if os.environ.get("SNAPSHOT_DIR") else recordings / "snapshots"
+    prune_snapshots(snapshots, cutoff)
     for db in sorted(recordings.glob("*_full_????-??-??.db")):
         try:
             day = dt.date.fromisoformat(db.stem[-10:])

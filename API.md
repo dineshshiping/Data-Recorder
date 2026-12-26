@@ -137,7 +137,7 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/health"
 | `empty` | अभी कोई recording file नहीं |
 | `ok` | Market hours में हाल का packet मिला |
 | `stale` | Market hours (`09:15`–`15:30`, Mon–Fri) में आखिरी packet `API_STALE_TICK_SEC` (default 120 s) से पुराना |
-| `closed` | Market hours के बाहर |
+| `closed` | Market hours के बाहर, या `data/nse_holidays.txt` में दी गई छुट्टी पर |
 
 मुख्य fields:
 
@@ -154,7 +154,8 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions"
 ```
 
 सभी sessions नई date पहले। Finalized sessions में SQLite और Parquet files के size और SHA-256 होते हैं (पिछले version की
-schema-1 sessions में `price_bands` file नहीं होती)। Manual gzip बनाया गया हो तो उसकी जानकारी भी।
+schema-1 sessions में `price_bands` file नहीं होती)। Manual gzip बनाया गया हो तो उसकी जानकारी भी। जो session file पढ़ी नहीं
+जा सकती, वह `error` field के साथ दिखती है; बाकी sessions फिर भी मिलते हैं।
 
 ## `GET /v1/sessions/{day}/manifest`
 
@@ -342,7 +343,8 @@ Dedup key: `(source, minute_ts, segment, symbol)`।
 curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/eod/health"
 ```
 
-`status`: `empty`, `ok` (latest session 5 दिन से नया), `stale`, या `incomplete` (कोई session verification में fail)।
+`status`: `empty` (file या table नहीं), `ok` (latest session 5 दिन से नया), `stale`, या `incomplete` (कोई session
+verification में fail, या file पढ़ी नहीं जा सकी)।
 
 ```text
 rows, sessions, verified_sessions, incomplete_sessions, first_date, last_date, age_days

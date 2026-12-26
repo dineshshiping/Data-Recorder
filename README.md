@@ -54,7 +54,13 @@ OpenAlgo को अलग server या instance पर तीसरे source �
 - **Lossless:** broker का हर accepted packet एक tick row बनता है। Parquet export SQLite की values बिना बदलाव रखता है।
 - **Book:** crossed, one-sided या malformed book हटाई या ठीक नहीं की जाती। वह `book_valid=0` के साथ रहती है और
   spread, liquidity या aggressor गणना में इस्तेमाल नहीं होती।
+- **Book की जाँच:** दोनों तरफ़ level 1 पर price हो, levels के बीच खाली level न हो, बिना price वाले level पर quantity
+  या orders न हों, और हर value finite हो। NaN, infinity, गलत text या 64-bit से बड़ी value `NULL` के रूप में रहती है
+  और book को `book_valid=0` बनाती है; पूरा packet नहीं छूटता।
 - **Partial packets:** जो field packet में नहीं आया, वह उसी symbol की पिछली value से भरता है। Volume कभी पीछे नहीं जाता।
+- **Store न हो सकने वाले ticks:** finite LTP या सही cumulative volume के बिना tick नहीं लिखा जाता; बाकी fields की ऐसी
+  value 0 बनती है। दोनों पहले 20 बार (फिर हर 1000वीं बार) `FEED_WARNING` में दर्ज होते हैं। इससे एक खराब packet
+  आगे की हर flush को नहीं रोक सकता।
 - **`last_traded_qty`:** केवल उसी packet की last trade quantity। यह कभी पिछले packet से नहीं भरी जाती; field न आए या
   गलत हो तो `NULL`। INDEX में हमेशा `NULL`। यह Delta-V नहीं है; दो packets के बीच का volume `cum_vol` के अंतर से लें।
 - **Gap के बाद:** disconnect या restart के बाद पुराना quote/depth तब तक इस्तेमाल नहीं होता जब तक नई valid two-sided
@@ -94,9 +100,9 @@ event बताता है कि LTQ और bands किस समय से 
 |---|---|---|
 | 08:58 Mon–Fri, या boot के 2 मिनट बाद | recorder | Login, subscribe, recording शुरू |
 | 15:35 | recorder | Queue खाली करके session बंद |
-| 15:45 | finalize | Integrity check, standalone SQLite, छह Parquet files, SHA-256 manifest |
+| 15:45 | finalize | Integrity check, standalone SQLite (rollback journal, WAL नहीं), छह Parquet files, SHA-256 manifest |
 | 16:15 | archive | 5 दिन से पुरानी SQLite, केवल verified Parquet मिलने पर हटती है |
-| 18:45 | EOD | NSE EQ bhavcopy sync |
+| 18:45, 21:15 | EOD | NSE EQ bhavcopy sync (देर से आई file के लिए दूसरा run) |
 
 Data का सफ़र:
 
@@ -268,8 +274,12 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/price-bands?date=2026-12-25"
 और delivery percent। Session तभी complete माना जाता है जब:
 
 - columns और requested date सही हों, और कोई symbol दोबारा न हो
-- OHLC finite और positive हो; volume और delivery quantity finite और negative न हों; delivery percent `0..100` हो
-- कम-से-कम 1,500 rows हों, और अगले verified session की rows के 98% से कम न हों
+- file valid UTF-8 हो
+- OHLC finite और positive हों और आपस में मेल खाएँ (high ≥ open, close, low; low ≤ open, close)
+- volume और delivery quantity finite और negative न हों, delivery quantity volume से ज़्यादा न हो, delivery percent
+  `0..100` हो
+- कम-से-कम 1,500 rows हों, और अगले verified session की rows के 98% से कम न हों (सबसे नए दिन के लिए पिछले session से
+  तुलना होती है)
 - stored row count verification record से बिल्कुल मिले
 
 कोई भी row गलत हो तो पूरी file reject होती है; आधा session कभी save नहीं होता। जो weekday holiday list में नहीं है, उसका
@@ -382,7 +392,11 @@ Failure पर व्यवहार:
 - Reconnect attempts सीमित हैं। Event queue भरने पर recorder चुपचाप packets नहीं छोड़ता; service fail होती है और यह
   journal में दिखता है।
 - systemd restart सीमित हैं (`StartLimitBurst=3` प्रति 8 घंटे: सुबह का start और दो automatic restarts)।
-- Packet parsing की errors पहले 20 बार `FEED_WARNING` rows में भी दर्ज होती हैं।
+- Broker ने login मना किया (गलत PIN/MPIN/TOTP) तो एक दिन में कुल 2 ही ऐसे attempts होते हैं, restarts और session
+  refresh मिलाकर। गिनती `data/kotak_login_guard.json` / `data/angel_login_guard.json` में रहती है; network error
+  नहीं गिना जाता। Limit पूरी होने पर recorder exit status 78 से रुकता है और systemd उसे restart नहीं करता
+  (`RestartPreventExitStatus=78`)। `.env` ठीक करके save करते ही गिनती reset होती है; फिर service खुद start करें।
+- Packet parsing की errors पहले 20 बार `FEED_WARNING` rows में भी दर्ज होती हैं (तीनों recorders में)।
 - Session के बीच exit होने पर अधूरा minute publish नहीं होता; restart पर वह raw rows और नए packets से बनता है।
 - Recorder restart न भी हो, तो 15:45 का finalize खुले minutes को raw rows से बनाकर publish करता है और `ended_ts`
   आखिरी packet का समय रखता है।

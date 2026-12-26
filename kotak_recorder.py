@@ -30,11 +30,21 @@ from dotenv import load_dotenv
 from neo_api_client import NeoAPI
 from neo_api_client.websocket.feed import WsToken
 
-from data_server import FullDepthWriter, is_listed_holiday, make_depth
+from data_server import (
+    AUTH_REJECTED_EXIT,
+    AuthRejected,
+    FullDepthWriter,
+    LoginGuard,
+    is_listed_holiday,
+    make_depth,
+)
 
 # --- Configuration ---
 
 BASE = Path(__file__).resolve().parent
+# Before Cfg reads its settings, so DEPTH_* and FULL_DEPTH_* in .env apply to manual runs too.
+# Values already in the environment (systemd EnvironmentFile) win.
+load_dotenv(BASE / ".env")
 
 
 # Times are IST HH:MM. QUEUE_MAX bounds memory: a full queue stops the recorder instead of dropping
@@ -129,14 +139,42 @@ def _err(resp):
     return (resp.get("error") or resp.get("Error") or resp.get("message")) if isinstance(resp, dict) else resp
 
 
+class LoginRefused(RuntimeError):
+    """Neo answered a login step without a session token (wrong TOTP/MPIN, blocked client)."""
+
+
+def _refused(resp) -> bool:
+    """True when the server itself answered with an error.
+
+    The SDK returns {"Error": ...} (capital E) for a non-JSON reply such as a proxy error page;
+    that says nothing about the credentials and is treated as a network problem.
+    """
+    return isinstance(resp, dict) and "Error" not in resp
+
+
+def _refused_exception(exc) -> bool:
+    """An SDK ApiException with a 4xx status (except 408/429) is the server refusing the login."""
+    status = getattr(exc, "status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+
+
+def login_guard():
+    """Refused logins are counted across restarts, so systemd restarts cannot add MPIN attempts."""
+    return LoginGuard(Path(config.DATA_DIR) / "kotak_login_guard.json", BASE / ".env")
+
+
 def get_authenticated_client():
     """Log in (TOTP, then MPIN) and return an authenticated NeoAPI client.
 
-    At most MAX_ATTEMPTS logins are tried, so a wrong MPIN cannot lock the account.
+    At most MAX_ATTEMPTS logins are tried per call, and at most MAX_REJECTED_LOGINS_PER_DAY refused
+    logins per day across restarts (AuthRejected after that), so a wrong MPIN cannot lock the account.
+    Network errors do not count as refusals.
     """
     env = _load_env()
+    guard = login_guard()
     last_err = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        guard.check()
         try:
             client = NeoAPI(consumer_key=env["KOTAK_CONSUMER_KEY"], environment="prod")
             resp = client.totp_login(
@@ -145,22 +183,31 @@ def get_authenticated_client():
                 totp=generate_safe_totp(env["KOTAK_TOTP_SECRET"]),
             )
             if not _ok(resp):
-                raise RuntimeError(f"totp_login failed: {_err(resp)}")
+                error = LoginRefused if _refused(resp) else RuntimeError
+                raise error(f"totp_login failed: {_err(resp)}")
             resp = client.totp_validate(mpin=env["KOTAK_MPIN"])
             if not _ok(resp):
-                raise RuntimeError(f"totp_validate failed: {_err(resp)}")
+                error = LoginRefused if _refused(resp) else RuntimeError
+                raise error(f"totp_validate failed: {_err(resp)}")
+            guard.succeeded()
             return client
         except Exception as e:
             last_err = e
-            print(f"[AUTH] Attempt {attempt}/{MAX_ATTEMPTS} failed: {e}")
-            if attempt < MAX_ATTEMPTS:
-                time.sleep(2)
+            if isinstance(e, LoginRefused) or _refused_exception(e):
+                count = guard.rejected()
+                print(f"[AUTH] Attempt {attempt}/{MAX_ATTEMPTS} refused ({count} today): {e}")
+            else:
+                print(f"[AUTH] Attempt {attempt}/{MAX_ATTEMPTS} failed: {e}")
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(2)
+    guard.check()  # the last refusal may have used up today's limit
     raise RuntimeError(f"Kotak Neo login failed after {MAX_ATTEMPTS} attempts: {last_err}")
 
 
 # --- Symbols ---
 
 NSE_N200_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty200list.csv"
+NIFTY200_MIN_SYMBOLS = 150  # fewer means a broken download (same rule as openalgo.py)
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
 INDEX_SYMBOL = "NIFTY 50"
 INDEX_TOKEN = "Nifty 50"  # Kotak subscribes indices by name, not by numeric token
@@ -184,6 +231,10 @@ def load_nifty200_symbols(cache_path="data/nifty200.csv"):
             r.raise_for_status()
             if "Symbol" not in r.text[:300]:
                 raise ValueError("unexpected NSE response (no Symbol header)")
+            # A truncated download must not replace a good cache.
+            found = {row["Symbol"] for row in _read_csv(r.text.lstrip("\ufeff")) if row.get("Symbol")}
+            if len(found) < NIFTY200_MIN_SYMBOLS:
+                raise ValueError(f"Nifty 200 list has only {len(found)} symbols")
             os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
             with open(cache_path + ".tmp", "w", encoding="utf-8", newline="") as f:
                 f.write(r.text)
@@ -209,12 +260,20 @@ def _fetch_segment(client, segment):
     return rows
 
 
-def _expiry(row):
-    """Contract expiry date, or None; timestamps in the NSE 1980 epoch are shifted to Unix time."""
+def _expiry(row, now_ts: float | None = None):
+    """Contract expiry date, or None; timestamps in the NSE 1980 epoch are shifted to Unix time.
+
+    The two readings of one number are always ten years apart, so the one nearer to today is
+    the right one. A fixed cutoff (such as 1.6e9) would break when 1980-epoch values pass it
+    in September 2030.
+    """
     ts = int(float(row.get("lExpiryDate") or row.get("pExpiryDate") or 0))
-    if 0 < ts < 1_600_000_000:
+    if ts <= 0:
+        return None
+    current = time.time() if now_ts is None else now_ts
+    if abs(ts + FO_EPOCH_OFFSET - current) < abs(ts - current):
         ts += FO_EPOCH_OFFSET
-    return dt.datetime.fromtimestamp(ts, config.IST).date() if ts > 0 else None
+    return dt.datetime.fromtimestamp(ts, config.IST).date()
 
 
 def _weekdays_left(today, expiry):
@@ -513,6 +572,12 @@ class LiveFeed:
                     self.client = get_authenticated_client()
                 self._run(self._open(on_ready))
                 return True
+            except AuthRejected as e:
+                # Refused credentials do not get better with more attempts; stop for the day.
+                self.auth_rejected = True
+                self.fatal_error = f"Kotak Neo login refused: {e}"
+                self._stop.set()
+                return False
             except Exception as e:
                 attempt += 1
                 print(f"[FEED] Connect attempt {attempt}/{config.MAX_CONNECT_ATTEMPTS} failed: {e!r}")
@@ -548,11 +613,12 @@ class LiveFeed:
     def reconnect(self):
         """Reopen the socket and bracket the outage with DISCONNECT and RECONNECT events.
 
-        DISCONNECT is stamped at the last tick, so the gap covers the silent seconds. Running out
-        of attempts sets fatal_error and stops the recorder.
+        DISCONNECT is stamped at the last tick, or at the last successful connect when no tick
+        came after it, so the gap covers the silent seconds without reaching back before the
+        previous RECONNECT. Running out of attempts sets fatal_error and stops the recorder.
         """
         down_ts = time.time()
-        since = self.last_tick_ts or down_ts
+        since = max(self.last_tick_ts, self._connected_at) or down_ts
         self._enqueue({"type": "DISCONNECT", "ts": since})
         self._close_ws()
 
@@ -561,7 +627,7 @@ class LiveFeed:
             self._enqueue({"type": "RECONNECT", "ts": current, "gap_sec": round(current - since, 3)})
 
         if not self._connect_with_backoff(on_ready):
-            self.fatal_error = "Kotak reconnect attempts exhausted"
+            self.fatal_error = self.fatal_error or "Kotak reconnect attempts exhausted"
             self._stop.set()
 
     def stop(self):
@@ -580,10 +646,10 @@ class LiveFeed:
 class FullDepthKotakFeed(LiveFeed):
     """LiveFeed that also attaches each five-level book to its TICK event as `_depth`."""
 
-    def _run(self, coro, timeout=30):
+    def _run(self, coro, timeout=90):
         # Each subscribe call can wait up to the SDK's 5 s ack timeout, and the full Nifty 200
         # cash + FUT + index set needs about 15 calls. 90 s leaves room for slow acks and stays
-        # well inside systemd's TimeoutStopSec.
+        # well inside systemd's TimeoutStopSec. (The default was 30, so min() never reached 90.)
         return super()._run(coro, timeout=min(timeout, 90))
 
     async def _open(self, on_ready=None):
@@ -697,7 +763,11 @@ def main():
     if is_listed_holiday(config.DATA_DIR, now().date()):
         print("Listed NSE holiday; nothing to record.")
         return
-    client = get_authenticated_client()
+    try:
+        client = get_authenticated_client()
+    except AuthRejected as e:
+        print(f"[AUTH] {e}")
+        sys.exit(AUTH_REJECTED_EXIT)  # systemd does not restart on this status
     symbols = load_nifty200_symbols(os.path.join(config.DATA_DIR, "nifty200.csv"))
     token_to_info, _ = load_symbol_maps(client, symbols)
     segs = [x["segment"] for x in token_to_info.values()]
@@ -737,8 +807,9 @@ def main():
                     f"[{now():%H:%M:%S}] ticks {ticks:,} depth {depth:,} coverage {depth*100/max(1,ticks):.1f}% queue {q.qsize()}"
                 )
     except RuntimeError:
-        # feed.start() raises when a stop signal arrives while it is still connecting.
-        if not stop["flag"]:
+        # feed.start() raises when a stop signal arrives while it is still connecting,
+        # or when the broker refused a session refresh (exit status below).
+        if not stop["flag"] and not getattr(feed, "auth_rejected", False):
             raise
     finally:
         feed.stop()
@@ -752,6 +823,9 @@ def main():
         writer.add_feed_event("SESSION_END", time.time())
         writer.close(publish_open=now().strftime("%H:%M") >= config.SHUTDOWN_TIME)
         print(f"Saved {ticks:,} ticks / {depth:,} depth -> {path}")
+    if getattr(feed, "auth_rejected", False):
+        print(f"[AUTH] {feed.fatal_error}")
+        sys.exit(AUTH_REJECTED_EXIT)  # refused credentials: no systemd restart
     # Exit non-zero on a fatal feed error so systemd restarts the recorder.
     if feed.fatal_error:
         raise RuntimeError(feed.fatal_error)

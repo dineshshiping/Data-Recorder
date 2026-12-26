@@ -689,6 +689,22 @@ def test_same_minute_restart_keeps_packets_in_their_minute(tmp_path):
 # --- Last Traded Quantity And Circuit Limits ---
 
 
+def test_restart_replays_clamped_packets_received_before_any_newer_packet(tmp_path):
+    p = tmp_path / "clamp-restart.db"
+    w = FullDepthWriter(p, "KOTAK", flush_size=1)
+    w.add(_sym_event(30, "X", 1))
+    w.idle(now=200)  # minutes before 120 are published
+    w.add(_sym_event(100, "X", 5))  # clock stepped back: clamped into the open minute 120
+    w.flush()
+    w.conn.close()
+    w.lock.close()  # crash before any packet with ts >= 120 arrived
+    FullDepthWriter(p, "KOTAK", flush_size=1).close()
+    c = sqlite3.connect(p)
+    row = c.execute("select packet_count, volume_delta from depth_summary_1m where minute_ts=120").fetchone()
+    c.close()
+    assert row == (1, 4)
+
+
 def test_ltq_is_stored_per_packet_and_null_when_absent_or_malformed(tmp_path):
     p = tmp_path / "kotak_full_2026-01-05.db"
     w = FullDepthWriter(p, "KOTAK", flush_size=1)
@@ -821,6 +837,82 @@ def test_oversized_ltq_or_band_cannot_block_the_writer(tmp_path):
 
 
 # --- Parquet And Finalize ---
+
+
+def test_book_validation_rejects_gaps_non_finite_values_and_priceless_quantity():
+    lvl = lambda price, qty=10, orders=1: {"price": price, "qty": qty, "orders": orders}
+    empty = lvl(0.0, 0, 0)
+    bids = [lvl(100.0), lvl(99.95)] + [empty] * 3
+    asks = [lvl(100.05), lvl(100.1)] + [empty] * 3
+    assert validate_book(bids, asks)  # trailing empty levels are normal
+    assert not validate_book([lvl(100.0), lvl(float("nan"))] + [empty] * 3, asks)
+    assert not validate_book(bids, [lvl(100.05), lvl(float("inf"))] + [empty] * 3)
+    assert not validate_book([empty, lvl(99.95)] + [empty] * 3, asks)  # level 1 missing
+    assert not validate_book([lvl(0.0, 500, 3), lvl(100.0)] + [empty] * 3, asks)
+    assert not validate_book([lvl(100.0), lvl(0.0, 500, 3)] + [empty] * 3, asks)
+    assert not validate_book([lvl(100.0, None)] + [empty] * 4, asks)
+
+
+def test_malformed_depth_values_keep_the_tick_and_never_block_the_writer(tmp_path):
+    d = make_depth(
+        receive_ts=61,
+        exchange_ts="25/12/2026 10:00:00",
+        segment="CASH",
+        symbol="X",
+        token="1",
+        sequence_number="n/a",
+        bids=[{"price": "100", "quantity": "12x", "orders": 1}],
+        asks=[{"price": float("nan"), "quantity": 5, "orders": 1}],
+        total_buy_qty=float("nan"),
+        total_sell_qty=1e30,
+    )
+    assert d["book_valid"] == 0
+    assert (d["exchange_ts"], d["sequence_number"], d["total_buy_qty"], d["total_sell_qty"]) == (None,) * 4
+    assert d["bids"][0] == {"price": 100.0, "qty": None, "orders": 1}
+    assert d["asks"][0]["price"] is None
+    p = tmp_path / "malformed.db"
+    w = FullDepthWriter(p, "KOTAK", flush_size=1)
+    tick = event(61, 100)
+    tick["_depth"] = d
+    w.add(tick)
+    w.add(event(62, 110))  # the next flush still works
+    w.close()
+    c = sqlite3.connect(p)
+    assert c.execute("select count(*) from depth5").fetchone()[0] == 2
+    first = c.execute("select bid_qty_1, ask_price_1, book_valid from depth5 order by event_id").fetchone()
+    c.close()
+    assert first == (None, None, 0)
+
+
+def test_unstorable_tick_values_are_skipped_or_zeroed_with_a_warning(tmp_path):
+    p = tmp_path / "nan.db"
+    w = FullDepthWriter(p, "KOTAK", flush_size=1)
+    bad = _band_tick(61)
+    bad["ltp"] = float("nan")  # SQLite would store NULL in a NOT NULL column and fail every flush
+    assert w.add(bad) is None
+    odd = _band_tick(62)
+    odd["atp"], odd["oi"] = float("inf"), 2**70
+    eid = w.add(odd)
+    good = w.add(_band_tick(63))
+    w.close()
+    assert good == eid + 1  # the skipped tick used no event ID
+    c = sqlite3.connect(p)
+    rows = c.execute("select ts, atp, oi from ticks order by id").fetchall()
+    warnings = [r[0] for r in c.execute("select message from feed_events where event_type='FEED_WARNING'")]
+    c.close()
+    assert rows == [(62.0, 0.0, 0), (63.0, 100.0, 0)]
+    assert len(warnings) == 2 and "skipped" in warnings[0] and "atp,oi" in warnings[1]
+
+
+def test_merge_summary_accepts_rows_without_prices():
+    base = dict.fromkeys(SUMMARY_FIELDS, 0)
+    base.update(minute_ts=60, segment="CASH", symbol="X", high=None, low=None)
+    row = tuple(base[k] for k in SUMMARY_FIELDS)
+    merged = dict(zip(SUMMARY_FIELDS, data_server.merge_summary(row, row)))
+    assert merged["low"] is None and merged["high"] is None
+    priced = tuple(dict(base, low=99.5, high=101.0)[k] for k in SUMMARY_FIELDS)
+    merged = dict(zip(SUMMARY_FIELDS, data_server.merge_summary(row, priced)))
+    assert (merged["low"], merged["high"]) == (99.5, 101.0)
 
 
 def test_parquet_preserves_float_precision_and_nullable_chunks(tmp_path):
@@ -976,6 +1068,23 @@ def test_finalize_schema1_session_publishes_six_artifacts(tmp_path):
 
 
 # --- Archive And Retention ---
+
+
+def test_finalized_sqlite_is_a_rollback_journal_file_that_opens_read_only(tmp_path):
+    p = tmp_path / "kotak_full_2026-12-24.db"
+    w = FullDepthWriter(p, "KOTAK")
+    w.add(event(61, 100))
+    w.close()
+    m = finalize(p, export_parquet=True)
+    header = p.read_bytes()[:20]
+    assert (header[18], header[19]) == (1, 1)  # (2, 2) would mark the file as WAL
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    assert conn.execute("pragma journal_mode").fetchone()[0] == "delete"
+    assert conn.execute("select count(*) from ticks").fetchone()[0] == 1
+    conn.close()
+    # a WAL file would need -shm next to it, which a read-only location cannot create
+    assert not p.with_name(p.name + "-wal").exists() and not p.with_name(p.name + "-shm").exists()
+    assert sha256(p) == m["sha256"]  # reading did not change the published file
 
 
 def test_archive_removes_only_verified_old_sqlite(tmp_path):
@@ -1378,6 +1487,71 @@ def test_binary_artifacts_are_not_gzip_reencoded(tmp_path, monkeypatch):
     assert r.headers["content-length"] == "5000"
 
 
+def test_api_lists_sessions_and_eod_health_with_unreadable_files(tmp_path, monkeypatch):
+    token = "t" * 64
+    monkeypatch.setattr(data_server, "API_TOKEN", token)
+    monkeypatch.setattr(data_server, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(data_server, "FILE_PREFIX", "kotak_full_")
+    good = tmp_path / "kotak_full_2026-12-23.db"
+    w = FullDepthWriter(good, "KOTAK", trade_date="2026-12-23")
+    w.add(event(61, 100))
+    w.close()
+    (tmp_path / "kotak_full_2026-12-24.db").write_bytes(b"not sqlite" * 100)
+    eod = tmp_path / "eod.db"
+    eod.write_bytes(b"")  # created, never loaded: an empty database without tables
+    monkeypatch.setattr(data_server, "EOD_DB_PATH", eod)
+    client = TestClient(data_server.app)
+    h = {"Authorization": "Bearer " + token}
+    r = client.get("/v1/sessions", headers=h)
+    assert r.status_code == 200
+    by_date = {s["trade_date"]: s for s in r.json()["sessions"]}
+    assert by_date["2026-12-23"]["tick_count"] == 1
+    assert "unreadable" in by_date["2026-12-24"]["error"]
+    r = client.get("/v1/eod/health", headers=h)
+    assert r.status_code == 200 and r.json()["status"] == "empty"
+
+
+def test_api_health_is_closed_not_stale_on_a_listed_holiday(tmp_path, monkeypatch):
+    token = "t" * 64
+    p = tmp_path / "kotak_full_2026-12-22.db"
+    w = FullDepthWriter(p, "KOTAK", trade_date="2026-12-22")
+    w.add(event(61, 100))  # last tick long ago
+    w.close()
+    monkeypatch.setattr(data_server, "API_TOKEN", token)
+    monkeypatch.setattr(data_server, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(data_server, "FILE_PREFIX", "kotak_full_")
+    monkeypatch.setattr(data_server, "HOLIDAYS_DIR", tmp_path)
+    real_datetime = dt.datetime
+
+    class Wednesday(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = real_datetime(2026, 12, 23, 10, 0, 0)
+            return value.replace(tzinfo=tz) if tz else value
+
+    monkeypatch.setattr(data_server.dt, "datetime", Wednesday)
+    client = TestClient(data_server.app)
+    h = {"Authorization": "Bearer " + token}
+    assert client.get("/v1/health", headers=h).json()["status"] == "stale"
+    (tmp_path / "nse_holidays.txt").write_text("2026-12-23\n")
+    assert client.get("/v1/health", headers=h).json()["status"] == "closed"
+
+
+def test_snapshot_download_refuses_a_symlink(tmp_path, monkeypatch):
+    token = "t" * 64
+    monkeypatch.setattr(data_server, "API_TOKEN", token)
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir()
+    target = tmp_path / "secret.db"
+    target.write_bytes(b"x" * 100)
+    (snaps / f"{data_server.FILE_PREFIX}2026-12-24.snapshot.db").symlink_to(target)
+    monkeypatch.setattr(data_server, "SNAPSHOT_DIR", snaps)
+    r = TestClient(data_server.app).get(
+        "/v1/sessions/2026-12-24/snapshot", headers={"Authorization": "Bearer " + token}
+    )
+    assert r.status_code == 409
+
+
 # --- Recorders (Kotak / Angel / OpenAlgo) ---
 
 
@@ -1411,6 +1585,7 @@ def test_reconnect_exhaustion_sets_fatal_and_marks_gap_at_last_tick():
 
     feed = kotak_recorder.LiveFeed.__new__(kotak_recorder.LiveFeed)
     feed.last_tick_ts = 123.0
+    feed._connected_at = 100.0  # connected before the last tick
     feed.tick_queue = queue.Queue()
     feed._stop = threading.Event()
     feed.fatal_error = None
@@ -1664,6 +1839,194 @@ def test_angel_feed_connection_verifies_tls(monkeypatch):
     assert captured["sslopt"]["cert_reqs"] == ssl.CERT_REQUIRED and captured["sslopt"]["check_hostname"]
 
 
+def test_login_guard_caps_refused_logins_across_restarts(tmp_path):
+    from data_server import AuthRejected, LoginGuard
+
+    env = tmp_path / ".env"
+    env.write_text("X=1\n")
+    state = tmp_path / "guard.json"
+    LoginGuard(state, env, limit=2).rejected()
+    guard = LoginGuard(state, env, limit=2)  # a restarted process sees the earlier refusal
+    guard.check()
+    guard.rejected()
+    with pytest.raises(AuthRejected):
+        LoginGuard(state, env, limit=2).check()
+    # saving .env (fixed credentials) allows new attempts
+    os.utime(env, ns=(env.stat().st_atime_ns, env.stat().st_mtime_ns + 1_000_000_000))
+    LoginGuard(state, env, limit=2).check()
+    # a successful login resets the count
+    g = LoginGuard(state, env, limit=1)
+    g.rejected()
+    g.succeeded()
+    g.check()
+    # yesterday's refusals do not count today
+    state.write_text(json.dumps({"date": "2000-01-01", "env_mtime_ns": env.stat().st_mtime_ns, "rejections": 9}))
+    LoginGuard(state, env, limit=1).check()
+
+
+def test_angel_refused_logins_stop_for_the_day_but_network_errors_do_not_count(tmp_path, monkeypatch):
+    import angel_recorder
+
+    for key in angel_recorder.KEYS:
+        monkeypatch.setenv(key, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+    monkeypatch.setattr(angel_recorder.config, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(angel_recorder.time, "sleep", lambda _s: None)
+    calls = {"n": 0, "mode": "network"}
+
+    class FakeSmartConnect:
+        def __init__(self, api_key):
+            calls["n"] += 1
+
+        def generateSession(self, *_args):
+            if calls["mode"] == "network":
+                raise ConnectionError("offline")
+            return {"status": False, "message": "Invalid totp", "errorcode": "AB1050", "data": None}
+
+    monkeypatch.setattr(angel_recorder, "SmartConnect", FakeSmartConnect)
+    with pytest.raises(RuntimeError, match="login failed"):
+        angel_recorder.get_authenticated_client()  # two network failures are not refusals
+    calls["mode"] = "refused"
+    with pytest.raises(angel_recorder.AuthRejected):
+        angel_recorder.get_authenticated_client()  # two refusals use up the day
+    with pytest.raises(angel_recorder.AuthRejected):
+        angel_recorder.get_authenticated_client()  # a restarted process does not try again
+    assert calls["n"] == 4
+
+
+def test_kotak_counts_only_server_refusals(tmp_path, monkeypatch):
+    import kotak_recorder
+
+    env = {
+        "KOTAK_CONSUMER_KEY": "k",
+        "KOTAK_MOBILE_NUMBER": "+911234567890",
+        "KOTAK_UCC": "U",
+        "KOTAK_MPIN": "123456",
+        "KOTAK_TOTP_SECRET": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(kotak_recorder.config, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(kotak_recorder.time, "sleep", lambda _s: None)
+    replies = []
+
+    class FakeNeo:
+        def __init__(self, **_kwargs):
+            pass
+
+        def totp_login(self, **_kwargs):
+            return replies.pop(0)
+
+    monkeypatch.setattr(kotak_recorder, "NeoAPI", FakeNeo)
+    replies[:] = [{"Error": "Unexpected response format. Expected JSON but received something else."}] * 2
+    with pytest.raises(RuntimeError, match="login failed"):
+        kotak_recorder.get_authenticated_client()  # a proxy error page says nothing about the MPIN
+    replies[:] = [{"error": [{"code": "424", "message": "Invalid TOTP"}]}] * 2
+    with pytest.raises(kotak_recorder.AuthRejected):
+        kotak_recorder.get_authenticated_client()
+    assert replies == []
+
+
+def test_refused_session_refresh_stops_the_feed_without_more_logins(monkeypatch):
+    import angel_recorder
+    import kotak_recorder
+
+    for module in (kotak_recorder, angel_recorder):
+        feed = module.LiveFeed.__new__(module.LiveFeed)
+        feed._stop = threading.Event()
+        feed._close_ws = lambda: None
+        feed.fatal_error = None
+        opens = {"n": 0}
+
+        def fail(*_args, **_kwargs):
+            opens["n"] += 1
+            raise RuntimeError("offline")
+
+        def refused():
+            raise module.AuthRejected("refused")
+
+        feed._open = fail
+        if module is kotak_recorder:
+            feed._run = lambda value, timeout=180: value
+        monkeypatch.setattr(module, "get_authenticated_client", refused)
+        monkeypatch.setattr(module.config, "MAX_CONNECT_ATTEMPTS", 10)
+        monkeypatch.setattr(module, "BACKOFF_SEC", (0,))
+        assert feed._connect_with_backoff() is False
+        assert opens["n"] == 2  # the refresh before the third attempt was refused: stop there
+        assert feed.auth_rejected and feed._stop.is_set() and "refused" in feed.fatal_error
+
+
+def test_disconnect_after_a_tickless_reconnect_starts_at_that_reconnect():
+    import angel_recorder
+    import kotak_recorder
+
+    for module in (kotak_recorder, angel_recorder):
+        feed = module.LiveFeed.__new__(module.LiveFeed)
+        feed.last_tick_ts, feed._connected_at = 100.0, 250.0  # reconnected at 250, no tick since
+        feed.tick_queue = queue.Queue()
+        feed._stop = threading.Event()
+        feed.fatal_error = None
+        feed._close_ws = lambda: None
+        feed._connect_with_backoff = lambda callback: False
+        feed.reconnect()
+        assert feed.tick_queue.get_nowait() == {"type": "DISCONNECT", "ts": 250.0}
+
+
+def test_angel_late_open_of_a_replaced_socket_is_ignored():
+    import angel_recorder
+
+    feed = angel_recorder.LiveFeed.__new__(angel_recorder.LiveFeed)
+    feed._opened = threading.Event()
+    feed._connected_at = 0.0
+    feed.token_to_info = {"nse_cm:1": {"token": "1", "segment": "CASH", "exch_seg": "nse_cm"}}
+    seen = []
+    feed._on_ready = lambda: seen.append("RECONNECT")
+    feed._ws = object()  # the socket of the current attempt
+    old = SimpleNamespace(subscribe=lambda *args: seen.append("subscribe"))
+    feed._handle_open(old)
+    assert seen == [] and not feed._opened.is_set()
+
+
+def test_kotak_full_depth_open_gets_the_90_second_budget(monkeypatch):
+    import kotak_recorder
+
+    seen = []
+    monkeypatch.setattr(kotak_recorder.LiveFeed, "_run", lambda self, coro, timeout=180: seen.append(timeout))
+    feed = kotak_recorder.FullDepthKotakFeed.__new__(kotak_recorder.FullDepthKotakFeed)
+    feed._run("open")
+    feed._run("close", timeout=10)
+    assert seen == [90, 10]
+
+
+def test_kotak_expiry_reads_both_epochs_after_2030():
+    import kotak_recorder
+
+    now = dt.datetime(2031, 1, 10, tzinfo=IST).timestamp()
+    expiry = dt.datetime(2031, 1, 30, 15, 30, tzinfo=IST)
+    unix = int(expiry.timestamp())
+    nse = unix - kotak_recorder.FO_EPOCH_OFFSET
+    assert nse > 1_600_000_000  # the old fixed cutoff would have read this as a 2021 date
+    assert kotak_recorder._expiry({"lExpiryDate": str(nse)}, now) == expiry.date()
+    assert kotak_recorder._expiry({"lExpiryDate": str(unix)}, now) == expiry.date()
+    assert kotak_recorder._expiry({"lExpiryDate": "0"}, now) is None
+
+
+def test_recorders_keep_the_nifty200_cache_when_a_download_is_truncated(tmp_path, monkeypatch):
+    import angel_recorder
+    import kotak_recorder
+
+    header = "Company Name,Industry,Symbol,Series,ISIN Code\n"
+    good = header + "".join(f"C{i},X,SYM{i},EQ,IN{i}\n" for i in range(200))
+    short = header + "C1,X,SYM1,EQ,IN1\n"
+    reply = SimpleNamespace(text=short, raise_for_status=lambda: None)
+    for module in (kotak_recorder, angel_recorder):
+        cache = tmp_path / f"{module.__name__}.csv"
+        cache.write_text(good)
+        os.utime(cache, (0, 0))  # older than 7 days: forces a refresh
+        monkeypatch.setattr(module.requests, "get", lambda *args, **kwargs: reply)
+        assert len(module.load_nifty200_symbols(str(cache))) == 200
+        assert cache.read_text() == good
+
+
 def test_openalgo_callback_queues_and_main_thread_writes(tmp_path, monkeypatch):
     import openalgo
 
@@ -1850,6 +2213,76 @@ def test_openalgo_refuses_stale_timer_above_publication_grace(monkeypatch):
 # --- EOD Loader And Holiday Lists ---
 
 
+def _openalgo_recorder(monkeypatch):
+    import openalgo
+
+    rec = openalgo.Recorder.__new__(openalgo.Recorder)
+    rec.events = queue.Queue()
+    rec.info = {("NSE", "SBIN"): {"exchange": "NSE", "symbol": "SBIN", "segment": "CASH"}}
+    rec.last_state, rec.warned_missing_ltp, rec.warned_unknown = {}, set(), set()
+    rec.last_market_ts, rec.subscription_ready, rec.connection_had_data = 0.0, True, False
+    rec.stop = threading.Event()
+    rec.authenticated = True
+    rec.stale_disconnect_queued = False
+    rec.ws = None
+    monkeypatch.setattr(openalgo, "MARKET_OPEN", "00:00")
+    monkeypatch.setattr(openalgo, "MARKET_CLOSE", "23:59")
+    return openalgo, rec
+
+
+def test_openalgo_malformed_values_never_hang_or_drop_the_tick(monkeypatch):
+    openalgo, rec = _openalgo_recorder(monkeypatch)
+    assert openalgo.epoch_seconds(float("inf")) is None  # used to loop forever on the socket thread
+    assert openalgo.epoch_seconds("1e999") is None
+    assert openalgo.epoch_seconds(float("nan")) is None
+    assert openalgo.epoch_seconds(1_700_000_000_123) == 1_700_000_000.123
+    msg = lambda data: {"type": "market_data", "exchange": "NSE", "symbol": "SBIN", "data": data}
+    first = rec._market_event(msg({"ltp": 100.0, "volume": 10, "atp": 99.5}))
+    second = rec._market_event(
+        msg(
+            {
+                "ltp": "NaN",
+                "volume": "12.5x",
+                "atp": "bad",
+                "timestamp": float("inf"),
+                "depth": {
+                    "buy": [{"price": 99.95, "quantity": "12.5", "orders": 1}],
+                    "sell": [{"price": "oops", "quantity": 7, "orders": 2}],
+                },
+            }
+        )
+    )
+    assert first is not None and second is not None
+    assert (second["ltp"], second["cum_vol"], second["atp"]) == (100.0, 10, 99.5)  # carried forward
+    assert second["best_bid"] == 99.95 and second["best_ask"] == 0.0
+    assert second["_depth"]["exchange_ts"] is None and second["_depth"]["book_valid"] == 0
+
+
+def test_openalgo_bad_packets_are_reported_at_most_20_times(monkeypatch):
+    openalgo, rec = _openalgo_recorder(monkeypatch)
+
+    def broken(_message):
+        raise ValueError("bad packet")
+
+    rec._market_event = broken
+    payload = json.dumps({"type": "market_data", "exchange": "NSE", "symbol": "SBIN", "data": {}})
+    for _ in range(25):
+        rec.on_message(None, payload)
+    warnings = [rec.events.get_nowait() for _ in range(rec.events.qsize())]
+    assert len(warnings) == 20 and all(w["type"] == "FEED_WARNING" for w in warnings)
+    assert rec.bad_messages == 25
+
+
+def test_openalgo_late_close_of_a_replaced_socket_is_ignored(monkeypatch):
+    openalgo, rec = _openalgo_recorder(monkeypatch)
+    old, current = object(), object()
+    rec.ws = current
+    rec.on_close(old, 1000, "late")
+    assert rec.events.empty() and rec.authenticated
+    rec.on_close(current, 1006, "dropped")
+    assert rec.events.get_nowait()["type"] == "DISCONNECT"
+
+
 def test_eod_fetch_keeps_all_eq_and_rejects_partial(monkeypatch):
     csv_text = """SYMBOL,SERIES,DATE1,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,CLOSE_PRICE,TTL_TRD_QNTY,DELIV_QTY,DELIV_PER
 AAA,EQ,01-Jan-2026,10,11,9,10.5,1000,500,50
@@ -1979,6 +2412,65 @@ def test_listed_holiday_detection(tmp_path):
 
 
 # --- Upstox History (Offline, Mocked HTTP) ---
+
+
+def _eod_reply(monkeypatch, body: bytes):
+    class Response:
+        status_code = 200
+        content = body
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(eod_loader.requests, "get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(eod_loader, "MIN_EQ_ROWS", 1)
+
+
+def test_eod_fetch_rejects_inconsistent_ohlc_excess_delivery_and_bad_bytes(monkeypatch):
+    header = "SYMBOL,SERIES,DATE1,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,CLOSE_PRICE,TTL_TRD_QNTY,DELIV_QTY,DELIV_PER\n"
+    day = dt.date(2026, 1, 1)
+    _eod_reply(monkeypatch, (header + "AAA,EQ,01-Jan-2026,10,11,9,10.5,1000,500,50\n").encode())
+    assert len(eod_loader.fetch(day)) == 1
+    for row, message in (
+        ("AAA,EQ,01-Jan-2026,10,9.5,9,10.5,1000,500,50", "inconsistent OHLC"),  # high below close
+        ("AAA,EQ,01-Jan-2026,10,11,10.2,10.5,1000,500,50", "inconsistent OHLC"),  # low above open
+        ("AAA,EQ,01-Jan-2026,10,11,9,10.5,1000,1500,50", "delivery above traded volume"),
+    ):
+        _eod_reply(monkeypatch, (header + row + "\n").encode())
+        with pytest.raises(ValueError, match=message):
+            eod_loader.fetch(day)
+    _eod_reply(monkeypatch, (header + "AAA,EQ,01-Jan-2026,10,11,9,10.5,1000,500,50\n").encode() + b"\xff\n")
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        eod_loader.fetch(day)
+
+
+def test_eod_newest_session_is_compared_with_the_previous_one(tmp_path, monkeypatch):
+    real_datetime = dt.datetime
+
+    class Evening(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = real_datetime(2026, 12, 24, 19, 0, 0)
+            return value.replace(tzinfo=tz) if tz else value
+
+    monkeypatch.setattr(eod_loader.dt, "datetime", Evening)
+    monkeypatch.setattr(eod_loader, "DB", tmp_path / "eod.db")
+    monkeypatch.setattr(eod_loader, "MIN_EQ_ROWS", 1)
+    monkeypatch.setattr(eod_loader, "holidays", lambda: set())
+    monkeypatch.setattr(eod_loader.time, "sleep", lambda _: None)
+    conn = eod_loader.connect()
+    eod_loader.save_session(conn, dt.date(2026, 12, 23), [(f"S{i}", "2026-12-23", 1, 1, 1, 1, 1, 1, 100) for i in range(100)])
+    conn.close()
+    seen = {}
+
+    def fetch(day, minimum_rows=None):
+        seen[day] = minimum_rows
+        return []
+
+    monkeypatch.setattr(eod_loader, "fetch", fetch)
+    with pytest.raises(RuntimeError):
+        eod_loader.sync(1)
+    assert seen[dt.date(2026, 12, 24)] == 98  # 98% of the previous session, not MIN_EQ_ROWS
 
 
 def _expiry_ms(day):
@@ -2376,6 +2868,22 @@ def test_history_rate_limiter_and_watchdog_budget(monkeypatch):
     for span, cap in ((1.0, 50), (60.0, 500), (1800.0, 2000)):
         assert max(bisect.bisect_left(stamps, s + span) - i for i, s in enumerate(stamps)) <= cap
     assert max(b - a for a, b in zip(stamps, stamps[1:])) < 60  # no long pauses
+
+
+def test_history_changed_response_format_gives_up_after_two_retries(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_http_get(url, timeout=30.0):
+        calls["n"] += 1
+        return b'{"status":"success","data":{}}'  # no "candles": the format changed
+
+    monkeypatch.setattr(uh, "http_get", fake_http_get)
+    monkeypatch.setattr(uh, "sleep", lambda _s: None)
+    client = uh.Client()
+    client.limiter.wait = lambda: None
+    with pytest.raises(RuntimeError, match="unexpected response format"):
+        client.fetch("https://example.invalid/candles")
+    assert calls["n"] == 3  # first try plus two retries, not all eight back-offs
 
 
 def test_history_single_instance_lock(tmp_path):

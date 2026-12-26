@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
+import math
 import os
 import queue
 import signal
@@ -27,7 +28,13 @@ import requests
 import websocket
 from dotenv import load_dotenv
 
-from data_server import SUMMARY_IDLE_GRACE_SEC, FullDepthWriter, is_listed_holiday, make_depth
+from data_server import (
+    SUMMARY_IDLE_GRACE_SEC,
+    FullDepthWriter,
+    finite_float,
+    is_listed_holiday,
+    make_depth,
+)
 
 # --- Configuration ---
 
@@ -161,20 +168,30 @@ def epoch_seconds(value) -> float | None:
             return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
         except ValueError:
             return None
+    if not math.isfinite(number):
+        return None  # inf would never shrink below the limit and hang the socket thread
     while number > 10_000_000_000:
         number /= 1000.0
     return number
 
 
-def levels(items) -> list[dict[str, int | float]]:
-    """Up to five book levels as price/quantity/orders dicts, accepting the plugins' field names."""
+def levels(items) -> list[dict[str, Any]]:
+    """Up to five book levels as price/quantity/orders dicts, accepting the plugins' field names.
+
+    Values are passed on as sent; make_depth parses them and marks a book with malformed values
+    invalid instead of failing the whole packet.
+    """
     result = []
     for item in list(items or [])[:5]:
+        if not isinstance(item, dict):
+            # An unknown level shape is malformed, not empty: NaN makes make_depth mark the book invalid.
+            result.append({"price": float("nan"), "quantity": 0, "orders": 0})
+            continue
         result.append(
             {
-                "price": float(first(item, "price", default=0) or 0),
-                "quantity": int(first(item, "quantity", "qty", default=0) or 0),
-                "orders": int(first(item, "orders", "no_of_orders", "num_of_orders", default=0) or 0),
+                "price": first(item, "price", default=0),
+                "quantity": first(item, "quantity", "qty", default=0),
+                "orders": first(item, "orders", "no_of_orders", "num_of_orders", default=0),
             }
         )
     return result
@@ -224,6 +241,8 @@ class Recorder:
         self.warned_unknown: set[tuple[str, str]] = set()
         # True when the stale check already queued DISCONNECT, so on_close does not queue another.
         self.stale_disconnect_queued = False
+        self.subscribe_send_sec = 0.0
+        self.bad_messages = 0
         self.ws = None
         recordings = Path(os.getenv("RECORDINGS_DIR", BASE / "full_depth_data/openalgo/recordings"))
         self.path = recordings / f"openalgo_full_{now():%Y-%m-%d}.db"
@@ -259,6 +278,8 @@ class Recorder:
             batches.append((request_id, batch))
         self.pending_subscriptions = {request_id: len(batch) for request_id, batch in batches}
         self.subscription_ready = False
+        # Sending is paced at 0.2 s per batch; the ack timeout starts after the last send.
+        self.subscribe_send_sec = 0.2 * len(batches)
         for request_id, batch in batches:
             self.ws.send(
                 json.dumps(
@@ -302,8 +323,10 @@ class Recorder:
         asks = levels(depth.get("sell") or data.get("asks"))
         previous = self.last_state.get(key, {})
 
-        ltp_value = first(data, "ltp", "last_price", "last_traded_price")
-        ltp = float(ltp_value) if ltp_value not in (None, "") else float(previous.get("ltp", 0))
+        # A missing or malformed LTP keeps the previous one, like any other partial field.
+        ltp = finite_float(first(data, "ltp", "last_price", "last_traded_price"))
+        if ltp is None:
+            ltp = float(previous.get("ltp", 0))
         # Depth can arrive before the first trade; warn once and skip until there is an LTP.
         if ltp <= 0:
             if key not in self.warned_missing_ltp:
@@ -318,17 +341,21 @@ class Recorder:
             return None
 
         def numeric(names, cast, prior_key, default=0):
-            """Read a field; if it is absent, carry the previous value forward (partial packets).
+            """Read a field; if it is absent or malformed, carry the previous value forward.
 
-            Only absent fields are carried forward; a reported zero is stored as is.
+            A reported zero is stored as is.
             """
-            value = first(data, *names)
-            if value in (None, ""):
+            value = finite_float(first(data, *names))
+            if value is None or (cast is int and abs(value) >= 2**63):
                 return previous.get(prior_key, default)
-            return cast(float(value))
+            return cast(value)
 
-        bid = bids[0]["price"] if bids else numeric(("bid", "best_bid"), float, "best_bid")
-        ask = asks[0]["price"] if asks else numeric(("ask", "best_ask"), float, "best_ask")
+        def best(side, names, prior_key):
+            price = finite_float(side[0]["price"]) if side else None
+            return price if price is not None else numeric(names, float, prior_key)
+
+        bid = best(bids, ("bid", "best_bid"), "best_bid")
+        ask = best(asks, ("ask", "best_ask"), "best_ask")
         volume = numeric(("volume", "cum_volume", "volume_traded_today"), int, "cum_vol")
         # Cumulative volume never decreases within a session.
         volume = max(int(previous.get("cum_vol", 0)), int(volume))
@@ -442,7 +469,22 @@ class Recorder:
 
         if message_type != "market_data":
             return
-        event = self._market_event(message)
+        try:
+            event = self._market_event(message)
+        except Exception as exc:  # one bad packet must not end the stream or flood feed_events
+            if getattr(self, "fatal_error", None):
+                raise  # queue overflow: stop instead of dropping data
+            self.bad_messages = getattr(self, "bad_messages", 0) + 1
+            if self.bad_messages <= 20:
+                print(f"[FEED] Bad OpenAlgo message #{self.bad_messages} skipped: {exc!r}")
+                self.emit(
+                    {
+                        "type": "FEED_WARNING",
+                        "ts": time.time(),
+                        "message": f"dropped OpenAlgo packet #{self.bad_messages}: {exc!r}"[:500],
+                    }
+                )
+            return
         if event is not None:
             self.emit(event)
 
@@ -451,8 +493,14 @@ class Recorder:
         self.emit({"type": "FEED_ERROR", "ts": time.time(), "message": text})
         print("OpenAlgo WebSocket error:", text)
 
-    def on_close(self, *_):
-        """Queue DISCONNECT for an unexpected close, unless the stale check already queued one."""
+    def on_close(self, ws=None, *_):
+        """Queue DISCONNECT for an unexpected close, unless the stale check already queued one.
+
+        A late close of a socket that run() already replaced belongs to an outage that is
+        already recorded, and must not consume the next connection's state.
+        """
+        if ws is not None and self.ws is not None and ws is not self.ws:
+            return
         if not self.stop.is_set():
             self.authenticated = False
             if self.stale_disconnect_queued:
@@ -499,6 +547,8 @@ class Recorder:
                 self.connection_had_data = False
                 self.failure_reason = None
                 self.socket_open_at = 0.0
+                # A previous socket whose on_close never ran must not swallow this one's DISCONNECT.
+                self.stale_disconnect_queued = False
                 self.ws = websocket.WebSocketApp(
                     WS_URL,
                     on_open=self.on_open,
@@ -525,7 +575,7 @@ class Recorder:
                     if (
                         self.authenticated
                         and not self.subscription_ready
-                        and current - self.connected_at > AUTH_TIMEOUT_SEC
+                        and current - self.connected_at > AUTH_TIMEOUT_SEC + self.subscribe_send_sec
                     ):
                         self.failure_reason = "OpenAlgo subscription acknowledgement timeout"
                         self.ws.close()

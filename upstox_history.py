@@ -249,6 +249,9 @@ def http_get(url: str, timeout: float = 30.0) -> bytes:
 # Errors worth a retry: refused, reset, timeout and DNS failures (OSError, including URLError and SSL
 # errors), broken or truncated bodies (HTTPException, including IncompleteRead) and malformed JSON.
 TRANSIENT = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError)
+# Body errors: a truncated reply is worth a retry, a changed schema is not. Only this many retries.
+PARSE_ERRORS = (ValueError, KeyError, TypeError)
+MAX_PARSE_RETRIES = 2
 
 
 class Client:
@@ -276,6 +279,7 @@ class Client:
         Network and parse errors back off and retry; after 8 attempts RuntimeError is raised.
         """
         last = "unknown"
+        parse_failures = 0
         for attempt in range(8):
             self.limiter.wait()
             self.requests += 1
@@ -302,6 +306,12 @@ class Client:
                 raise PermanentError(f"HTTP {exc.code}: {text}") from exc
             except TRANSIENT as exc:
                 last = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, PARSE_ERRORS):
+                    parse_failures += 1
+                    # A cut-off body parses on the next try; a changed response format never does,
+                    # so it must not spend all eight back-offs (up to ~10 minutes) on every chunk.
+                    if parse_failures > MAX_PARSE_RETRIES:
+                        raise RuntimeError(f"unexpected response format ({last})") from exc
                 sleep(min(MAX_SLEEP_SEC, 5 * 2**attempt))
             finally:
                 touch_progress()  # any finished attempt, failed or not, shows the process is alive

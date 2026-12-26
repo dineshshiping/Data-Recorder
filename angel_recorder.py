@@ -35,9 +35,19 @@ from dotenv import load_dotenv
 from SmartApi import SmartConnect
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
-from data_server import FullDepthWriter, is_listed_holiday, make_depth
+from data_server import (
+    AUTH_REJECTED_EXIT,
+    AuthRejected,
+    FullDepthWriter,
+    LoginGuard,
+    is_listed_holiday,
+    make_depth,
+)
 
 BASE = Path(__file__).resolve().parent
+# Before Cfg reads its settings, so DEPTH_* and FULL_DEPTH_* in .env apply to manual runs too.
+# Values already in the environment (systemd EnvironmentFile) win.
+load_dotenv(BASE / ".env")
 
 
 # --- SDK Log Suppression ---
@@ -140,14 +150,27 @@ def generate_safe_totp(secret):
     return pyotp.TOTP(secret).now()
 
 
+class LoginRefused(RuntimeError):
+    """generateSession answered without a session (wrong PIN/TOTP/API key, blocked client)."""
+
+
+def login_guard():
+    """Refused logins are counted across restarts, so systemd restarts cannot add PIN attempts."""
+    return LoginGuard(Path(config.DATA_DIR) / "angel_login_guard.json", BASE / ".env")
+
+
 def get_authenticated_client():
     """Log in and return a SmartConnect client that holds a JWT and a feed token.
 
-    At most MAX_ATTEMPTS logins are tried, so a wrong PIN cannot lock the account.
+    At most MAX_ATTEMPTS logins are tried per call, and at most MAX_REJECTED_LOGINS_PER_DAY refused
+    logins per day across restarts (AuthRejected after that), so a wrong PIN cannot lock the account.
+    Network errors do not count as refusals.
     """
     env = _load_env()
+    guard = login_guard()
     last_err = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        guard.check()
         try:
             client = SmartConnect(api_key=env["ANGEL_API_KEY"])
             silence_sdk_logs()  # the constructor attached a log file again; detach it before any request
@@ -163,21 +186,30 @@ def get_authenticated_client():
             ):
                 # Report message and error code only; never log the token payload.
                 err = (resp.get("message"), resp.get("errorcode")) if isinstance(resp, dict) else resp
+                if isinstance(resp, dict):
+                    raise LoginRefused(f"generateSession failed: {err}")
                 raise RuntimeError(f"generateSession failed: {err}")
             if not client.getfeedToken():
                 raise RuntimeError("generateSession returned no feed token")
+            guard.succeeded()
             return client
+        except LoginRefused as e:
+            last_err = e
+            count = guard.rejected()
+            print(f"[AUTH] Attempt {attempt}/{MAX_ATTEMPTS} refused ({count} today): {e}")
         except Exception as e:
             last_err = e
             print(f"[AUTH] Attempt {attempt}/{MAX_ATTEMPTS} failed: {e}")
-            if attempt < MAX_ATTEMPTS:
-                time.sleep(2)
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(2)
+    guard.check()  # the last refusal may have used up today's limit
     raise RuntimeError(f"Angel One login failed after {MAX_ATTEMPTS} attempts: {last_err}")
 
 
 # --- Symbols ---
 
 NSE_N200_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty200list.csv"
+NIFTY200_MIN_SYMBOLS = 150  # fewer means a broken download (same rule as openalgo.py)
 ANGEL_SCRIP_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
 INDEX_SYMBOL = "NIFTY 50"
@@ -200,6 +232,10 @@ def load_nifty200_symbols(cache_path=os.path.join(config.DATA_DIR, "nifty200.csv
             r.raise_for_status()
             if "Symbol" not in r.text[:300]:
                 raise ValueError("unexpected NSE response (no Symbol header)")
+            # A truncated download must not replace a good cache.
+            found = {row["Symbol"] for row in _read_csv(r.text.lstrip("\ufeff")) if row.get("Symbol")}
+            if len(found) < NIFTY200_MIN_SYMBOLS:
+                raise ValueError(f"Nifty 200 list has only {len(found)} symbols")
             os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
             with open(cache_path + ".tmp", "w", encoding="utf-8", newline="") as f:
                 f.write(r.text)
@@ -445,7 +481,13 @@ class LiveFeed:
             print(f"[FEED] Socket thread ended: {e!r}")
 
     def _handle_open(self, ws):
-        """Subscribe all tokens in batches; runs on the socket thread before any tick can arrive."""
+        """Subscribe all tokens in batches; runs on the socket thread before any tick can arrive.
+
+        A socket that opens after its attempt timed out (it was already replaced) is ignored: it must
+        not queue RECONNECT or mark the new connection as subscribed.
+        """
+        if ws is not self._ws:
+            return
         try:
             if self._on_ready:
                 self._on_ready()  # RECONNECT is queued before the first subscription is sent
@@ -461,6 +503,8 @@ class LiveFeed:
                         f"rec{i:07d}", mode, [{"exchangeType": e, "tokens": t} for e, t in by_exch.items()]
                     )
                 time.sleep(config.BATCH_DELAY_SEC)
+            if ws is not self._ws:
+                return  # replaced while subscribing
             self._connected_at = time.time()
             self._opened.set()
             print(f"[FEED] Connected, subscribed {len(items)} tokens")
@@ -568,6 +612,12 @@ class LiveFeed:
                     self.client = get_authenticated_client()
                 self._open(on_ready)
                 return True
+            except AuthRejected as e:
+                # Refused credentials do not get better with more attempts; stop for the day.
+                self.auth_rejected = True
+                self.fatal_error = f"Angel One login refused: {e}"
+                self._stop.set()
+                return False
             except Exception as e:
                 attempt += 1
                 print(f"[FEED] Connect attempt {attempt}/{config.MAX_CONNECT_ATTEMPTS} failed: {e!r}")
@@ -609,11 +659,12 @@ class LiveFeed:
     def reconnect(self):
         """Reopen the socket and bracket the outage with DISCONNECT and RECONNECT events.
 
-        DISCONNECT is stamped at the last tick, so the gap covers the silent seconds. Running out
-        of attempts sets fatal_error and stops the recorder.
+        DISCONNECT is stamped at the last tick, or at the last successful connect when no tick
+        came after it, so the gap covers the silent seconds without reaching back before the
+        previous RECONNECT. Running out of attempts sets fatal_error and stops the recorder.
         """
         down_ts = time.time()
-        since = self.last_tick_ts or down_ts
+        since = max(self.last_tick_ts, self._connected_at) or down_ts
         self._enqueue({"type": "DISCONNECT", "ts": since})
         self._close_ws()
 
@@ -622,7 +673,7 @@ class LiveFeed:
             self._enqueue({"type": "RECONNECT", "ts": current, "gap_sec": round(current - since, 3)})
 
         if not self._connect_with_backoff(on_ready):
-            self.fatal_error = "Angel reconnect attempts exhausted"
+            self.fatal_error = self.fatal_error or "Angel reconnect attempts exhausted"
             self._stop.set()
 
     def stop(self):
@@ -723,7 +774,11 @@ def main():
     if is_listed_holiday(config.DATA_DIR, now().date()):
         print("Listed NSE holiday; nothing to record.")
         return
-    client = get_authenticated_client()
+    try:
+        client = get_authenticated_client()
+    except AuthRejected as e:
+        print(f"[AUTH] {e}")
+        sys.exit(AUTH_REJECTED_EXIT)  # systemd does not restart on this status
     symbols = load_nifty200_symbols()
     token_to_info, _ = load_symbol_maps(client, symbols)
     segs = [x["segment"] for x in token_to_info.values()]
@@ -763,8 +818,9 @@ def main():
                     f"[{now():%H:%M:%S}] ticks {ticks:,} depth {depth:,} coverage {depth*100/max(1,ticks):.1f}% queue {q.qsize()}"
                 )
     except RuntimeError:
-        # feed.start() raises when a stop signal arrives while it is still connecting.
-        if not stop["flag"]:
+        # feed.start() raises when a stop signal arrives while it is still connecting,
+        # or when the broker refused a session refresh (exit status below).
+        if not stop["flag"] and not getattr(feed, "auth_rejected", False):
             raise
     finally:
         feed.stop()
@@ -778,6 +834,9 @@ def main():
         writer.add_feed_event("SESSION_END", time.time())
         writer.close(publish_open=now().strftime("%H:%M") >= config.SHUTDOWN_TIME)
         print(f"Saved {ticks:,} ticks / {depth:,} depth -> {path}")
+    if getattr(feed, "auth_rejected", False):
+        print(f"[AUTH] {feed.fatal_error}")
+        sys.exit(AUTH_REJECTED_EXIT)  # refused credentials: no systemd restart
     # Exit non-zero on a fatal feed error so systemd restarts the recorder.
     if feed.fatal_error:
         raise RuntimeError(feed.fatal_error)

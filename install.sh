@@ -7,7 +7,7 @@
 #
 # install creates the hash-locked virtualenv, /etc/data-recorder-SOURCE.env (API token, paths) and
 # nine units: recorder (weekday 08:58 IST), API (loopback or WireGuard only), finalize (15:45),
-# archive (16:15, keeps 5 days of SQLite) and EOD (18:45). The repository must belong to a
+# archive (16:15, keeps 5 days of SQLite) and EOD (18:45, again at 21:15). The repository must belong to a
 # dedicated non-root account; services run as that account with a read-only system.
 # --replace-old also disables units left by earlier setups on this server.
 # uninstall removes the units only; recordings and the env file stay.
@@ -85,7 +85,8 @@ fi
 }
 command -v setpriv >/dev/null || { echo "setpriv (util-linux) is required"; exit 1; }
 # A running recorder may be using the virtualenv, so stop here before touching it.
-if pgrep -af "record_today.py|kotak_recorder.py|angel_recorder.py|openalgo.py" \
+# Match Python processes only, so an editor with a recorder file open does not block the install.
+if pgrep -af 'python[0-9.]*( .*)? ([^ ]*/)?(record_today|kotak_recorder|angel_recorder|openalgo)\.py( |$)' \
   | grep -v install.sh >/dev/null; then
   echo "stop the running recorder first"
   exit 1
@@ -111,7 +112,8 @@ API_HOST="$({ API_HOST_VALUE="$RAW_API_HOST" python3 - <<'PY'
 import ipaddress
 import os
 
-value = os.environ["API_HOST_VALUE"].strip()
+# Same syntax as python-dotenv: an inline "# comment" and surrounding quotes are allowed.
+value = os.environ["API_HOST_VALUE"].split(" #", 1)[0].strip().strip("'\"").strip()
 ip = ipaddress.ip_address(value)
 allowed = ip.is_loopback or any(
     ip in network
@@ -216,6 +218,8 @@ KillSignal=SIGINT
 TimeoutStopSec=120
 Restart=on-failure
 RestartSec=30
+# 78: the broker refused the login; a restart would only risk an account lock.
+RestartPreventExitStatus=78
 NoNewPrivileges=true
 UMask=0027
 PrivateTmp=true
@@ -325,6 +329,8 @@ EOF
 cat >"$SYSTEMD_DIR/$UNIT-eod.timer" <<EOF
 [Timer]
 OnCalendar=Mon..Fri *-*-* 18:45:00 Asia/Kolkata
+# Second run for a bhavcopy that NSE publishes late; a day already saved is not downloaded again.
+OnCalendar=Mon..Fri *-*-* 21:15:00 Asia/Kolkata
 Persistent=true
 Unit=$UNIT-eod.service
 
@@ -343,5 +349,10 @@ systemctl is-active --quiet "$UNIT-api.service" || {
   exit 1
 }
 echo "installed $SRC; API is bound to $API_HOST:8787"
+if ! grep -Eq '^[[:space:]]*[0-9]{4}-[0-9]{2}-[0-9]{2}' "$BASE/data/nse_holidays.txt"; then
+  echo "WARNING: $BASE/data/nse_holidays.txt lists no holidays. Add this year's official NSE"
+  echo "         trading holidays (YYYY-MM-DD, one per line), or on a holiday the recorder logs in"
+  echo "         and the EOD job reports the missing bhavcopy as a failure."
+fi
 echo "API token saved in $ENV_FILE"
 echo "status: sudo bash install.sh status $SRC"

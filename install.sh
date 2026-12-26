@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# Install, inspect or remove the systemd services of one recorder source.
+#
+#   sudo bash install.sh install   kotak|angel|openalgo [--replace-old]
+#   sudo bash install.sh status    kotak|angel|openalgo
+#   sudo bash install.sh uninstall kotak|angel|openalgo
+#
+# install creates the hash-locked virtualenv, /etc/data-recorder-SOURCE.env (API token, paths) and
+# nine units: recorder (weekday 08:58 IST), API (loopback or WireGuard only), finalize (15:45),
+# archive (16:15, keeps 5 days of SQLite) and EOD (18:45). The repository must belong to a
+# dedicated non-root account; services run as that account with a read-only system.
+# --replace-old also disables units left by earlier setups on this server.
+# uninstall removes the units only; recordings and the env file stay.
+set -euo pipefail
+
+ACTION="${1:-}"
+SRC="${2:-}"
+FLAG="${3:-}"
+if [[ ! "$SRC" =~ ^(kotak|angel|openalgo)$ ]]; then
+  echo "usage: $0 install|status|uninstall kotak|angel|openalgo [--replace-old]"
+  exit 2
+fi
+if [[ $EUID -ne 0 ]]; then
+  echo "run with sudo"
+  exit 2
+fi
+
+BASE="$(cd "$(dirname "$0")" && pwd)"
+[[ "$BASE" != *" "* ]] || { echo "repository path must not contain spaces"; exit 2; }
+UNIT="data-recorder-$SRC"
+ENV_FILE="/etc/$UNIT.env"
+PY="$BASE/venv/bin/python"
+RECORDINGS="$BASE/full_depth_data/$SRC/recordings"
+SYSTEMD_DIR="/etc/systemd/system"
+
+if [[ "$ACTION" == "status" ]]; then
+  [[ -f "$ENV_FILE" ]] || { echo "not installed"; exit 1; }
+  # Safe to source: install writes this file from validated values only.
+  set -a
+  source "$ENV_FILE"
+  set +a
+  systemctl list-timers --all | grep -E "NEXT|$UNIT" || true
+  systemctl show "$UNIT-recorder.service" -p ActiveState -p Result -p ExecMainStatus --no-pager || true
+  systemctl show "$UNIT-eod.service" -p Result -p ExecMainStatus --no-pager 2>/dev/null || true
+  api_get() {
+    local path="$1"
+    curl --silent --show-error --config - <<EOF
+header = "Authorization: Bearer $DATA_API_TOKEN"
+url = "http://$DATA_API_HOST:8787$path"
+EOF
+  }
+  api_get /v1/health || true
+  echo
+  api_get /v1/eod/health || true
+  echo
+  df -h "$RECORDINGS_DIR" | tail -1
+  exit
+fi
+
+if [[ "$ACTION" == "uninstall" ]]; then
+  for suffix in \
+    recorder.timer recorder.service api.service finalize.timer finalize.service \
+    archive.timer archive.service eod.timer eod.service; do
+    systemctl disable --now "$UNIT-$suffix" 2>/dev/null || true
+    rm -f "$SYSTEMD_DIR/$UNIT-$suffix"
+  done
+  systemctl daemon-reload
+  echo "services removed; recordings and $ENV_FILE kept"
+  exit
+fi
+
+[[ "$ACTION" == "install" ]] || { echo "unknown action"; exit 2; }
+
+# --- Preconditions ---
+RUN_UID="$(stat -c %u "$BASE")"
+RUN_GID="$(stat -c %g "$BASE")"
+if [[ "$RUN_UID" -eq 0 ]]; then
+  echo "repository must be owned by a dedicated non-root account before installation"
+  echo "example: sudo chown -R datarecorder:datarecorder $BASE"
+  exit 2
+fi
+[[ -f "$BASE/.env" ]] || {
+  echo "create $BASE/.env from .env.example first"
+  exit 1
+}
+command -v setpriv >/dev/null || { echo "setpriv (util-linux) is required"; exit 1; }
+# A running recorder may be using the virtualenv, so stop here before touching it.
+if pgrep -af "record_today.py|kotak_recorder.py|angel_recorder.py|openalgo.py" \
+  | grep -v install.sh >/dev/null; then
+  echo "stop the running recorder first"
+  exit 1
+fi
+
+# --- Virtualenv ---
+[[ -x "$PY" ]] || python3 -m venv "$BASE/venv"
+chown -R "$RUN_UID:$RUN_GID" "$BASE/venv"
+# pip runs as the service account; every package version and file hash is pinned.
+setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --clear-groups \
+  "$PY" -m pip install --quiet --disable-pip-version-check --require-hashes -r "$BASE/requirements.txt"
+# Afterwards root owns the virtualenv, so the service account cannot modify it.
+chown -R root:root "$BASE/venv"
+chmod -R go-w "$BASE/venv"
+chmod 600 "$BASE/.env"
+
+
+# --- API bind address ---
+# Allowed: 127.0.0.1, or an exact private IPv4 that is assigned to a WireGuard interface.
+RAW_API_HOST="$(sed -n 's/^DATA_API_HOST=//p' "$BASE/.env" | tail -1)"
+RAW_API_HOST="${RAW_API_HOST:-127.0.0.1}"
+API_HOST="$({ API_HOST_VALUE="$RAW_API_HOST" python3 - <<'PY'
+import ipaddress
+import os
+
+value = os.environ["API_HOST_VALUE"].strip()
+ip = ipaddress.ip_address(value)
+allowed = ip.is_loopback or any(
+    ip in network
+    for network in (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+)
+if ip.version != 4 or ip.is_unspecified or not allowed:
+    raise SystemExit("DATA_API_HOST must be 127.0.0.1 or an exact private WireGuard IPv4 address")
+print(ip)
+PY
+} 2>&1)" || { echo "$API_HOST"; exit 1; }
+
+API_INTERFACE="lo"
+if [[ "$API_HOST" != "127.0.0.1" ]]; then
+  command -v ip >/dev/null || { echo "iproute2 is required for WireGuard validation"; exit 1; }
+  API_INTERFACE=""
+  while read -r interface; do
+    [[ -n "$interface" ]] || continue
+    if ip -o -4 addr show dev "$interface" \
+      | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$API_HOST"; then
+      API_INTERFACE="$interface"
+      break
+    fi
+  done < <(ip -o link show type wireguard | awk -F': ' '{print $2}' | cut -d@ -f1)
+  [[ -n "$API_INTERFACE" ]] || {
+    echo "DATA_API_HOST=$API_HOST is not assigned to a WireGuard interface"
+    exit 1
+  }
+fi
+
+# --- Units from earlier setups (removed only with --replace-old) ---
+legacy=(
+  data-recorder.timer data-recorder.service data-recorder-eod.timer data-recorder-eod.service
+  orb-paper.timer orb-paper.service momentum-paper.timer momentum-paper.service
+  full-depth-kotak-api.service full-depth-angel-api.service
+  full-depth-kotak-recorder.timer full-depth-angel-recorder.timer
+)
+if [[ "$FLAG" == "--replace-old" ]]; then
+  for old_unit in "${legacy[@]}"; do
+    systemctl disable --now "$old_unit" 2>/dev/null || true
+    rm -f "$SYSTEMD_DIR/$old_unit"
+    rm -rf "$SYSTEMD_DIR/$old_unit.d"
+  done
+fi
+
+# --- Directories, env file and API token ---
+chown "$RUN_UID:$RUN_GID" "$BASE/.env"
+chmod 600 "$BASE/.env"
+install -d -m 0750 -o "$RUN_UID" -g "$RUN_GID" \
+  "$RECORDINGS" "$RECORDINGS/snapshots" "$BASE/data" "$BASE/logs"
+if [[ ! -f "$BASE/data/nse_holidays.txt" ]]; then
+  printf '%s\n' '# Official NSE holidays, YYYY-MM-DD, one per line' \
+    >"$BASE/data/nse_holidays.txt"
+  chown "$RUN_UID:$RUN_GID" "$BASE/data/nse_holidays.txt"
+fi
+
+# A reinstall keeps the existing API token so consumers do not need a new one.
+TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+if [[ -f "$ENV_FILE" ]]; then
+  OLD_TOKEN="$(sed -n 's/^DATA_API_TOKEN=//p' "$ENV_FILE" | head -1)"
+  [[ ${#OLD_TOKEN} -ge 64 ]] && TOKEN="$OLD_TOKEN"
+fi
+PREFIX="${SRC}_full_"
+RECORDER="$BASE/${SRC}_recorder.py"
+[[ "$SRC" == "openalgo" ]] && RECORDER="$BASE/openalgo.py"
+
+cat >"$ENV_FILE" <<EOF
+DATA_SOURCE=$SRC
+FILE_PREFIX=$PREFIX
+RECORDINGS_DIR=$RECORDINGS
+SNAPSHOT_DIR=$RECORDINGS/snapshots
+EOD_DB_PATH=$BASE/data/eod.db
+DATA_API_TOKEN=$TOKEN
+DATA_API_HOST=$API_HOST
+DATA_API_INTERFACE=$API_INTERFACE
+PYTHONPATH=$BASE
+FULL_DEPTH_MARKET_CLOSE=15:30
+FULL_DEPTH_SHUTDOWN_TIME=15:35
+EOF
+chmod 600 "$ENV_FILE"
+
+# --- Systemd units ---
+cat >"$SYSTEMD_DIR/$UNIT-recorder.service" <<EOF
+[Unit]
+Description=$SRC raw tick and five-depth recorder
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=8h
+# The morning timer start is one of the three, leaving two automatic restarts per day.
+StartLimitBurst=3
+
+[Service]
+User=$RUN_UID
+Group=$RUN_GID
+WorkingDirectory=$BASE
+EnvironmentFile=$ENV_FILE
+ExecStart=$PY -u $RECORDER
+KillSignal=SIGINT
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+UMask=0027
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$RECORDINGS $BASE/data $BASE/logs
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-recorder.timer" <<EOF
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:58:00 Asia/Kolkata
+OnBootSec=2min
+Unit=$UNIT-recorder.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-api.service" <<EOF
+[Unit]
+Description=$SRC authenticated read-only data API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$RUN_UID
+Group=$RUN_GID
+WorkingDirectory=$BASE
+EnvironmentFile=$ENV_FILE
+ExecStart=$PY -m uvicorn data_server:app --host $API_HOST --port 8787
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0027
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$RECORDINGS
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-finalize.service" <<EOF
+[Service]
+Type=oneshot
+User=$RUN_UID
+Group=$RUN_GID
+WorkingDirectory=$BASE
+EnvironmentFile=$ENV_FILE
+ExecStart=$PY $BASE/data_server.py finalize-today $RECORDINGS --prefix $PREFIX
+NoNewPrivileges=true
+UMask=0027
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$RECORDINGS
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-finalize.timer" <<EOF
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:45:00 Asia/Kolkata
+Persistent=true
+Unit=$UNIT-finalize.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-archive.service" <<EOF
+[Service]
+Type=oneshot
+User=$RUN_UID
+Group=$RUN_GID
+WorkingDirectory=$BASE
+EnvironmentFile=$ENV_FILE
+ExecStart=$PY $BASE/data_server.py archive $RECORDINGS --keep-days 5
+NoNewPrivileges=true
+UMask=0027
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$RECORDINGS
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-archive.timer" <<EOF
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:15:00 Asia/Kolkata
+Persistent=true
+Unit=$UNIT-archive.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-eod.service" <<EOF
+[Service]
+Type=oneshot
+User=$RUN_UID
+Group=$RUN_GID
+WorkingDirectory=$BASE
+EnvironmentFile=$ENV_FILE
+ExecStart=$PY -u $BASE/eod_loader.py
+NoNewPrivileges=true
+UMask=0027
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$BASE/data
+EOF
+
+cat >"$SYSTEMD_DIR/$UNIT-eod.timer" <<EOF
+[Timer]
+OnCalendar=Mon..Fri *-*-* 18:45:00 Asia/Kolkata
+Persistent=true
+Unit=$UNIT-eod.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable "$UNIT-api.service"
+systemctl enable --now \
+  "$UNIT-recorder.timer" "$UNIT-finalize.timer" "$UNIT-archive.timer" "$UNIT-eod.timer"
+# Restart so a reinstall picks up the new env file and bind address.
+systemctl restart "$UNIT-api.service"
+systemctl is-active --quiet "$UNIT-api.service" || {
+  echo "$UNIT-api.service failed to start"
+  exit 1
+}
+echo "installed $SRC; API is bound to $API_HOST:8787"
+echo "API token saved in $ENV_FILE"
+echo "status: sudo bash install.sh status $SRC"

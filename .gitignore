@@ -1,0 +1,14 @@
+.env
+venv/
+data/
+logs/
+full_depth_data/
+recordings/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.parquet
+*.manifest.json
+history/
